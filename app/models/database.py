@@ -313,6 +313,30 @@ class ContractorProfile(Base):
     looked_up_at = Column(DateTime, default=datetime.utcnow)
 
 
+class ContractorEdit(Base):
+    """An admin's corrections to a permit-derived contractor (or a company added by hand, such as
+    a vendor that never pulls permits). Everyone sees them. Keyed like ContractorProfile.
+
+    Contact fields: NULL = use the looked-up value, "" = hide it, text = show this instead.
+    """
+    __tablename__ = "contractor_edits"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    key = Column(String(255), nullable=False, unique=True, index=True)   # normalize_name()
+    name = Column(String(255), default="")            # display name; "" = the permit name
+    label = Column(String(255), default="")           # the permit name when last edited (admin list)
+    trades = Column(JSON, default=list)               # trade ids (TRADE_LABELS); [] = automatic
+    notes = Column(Text, default="")
+    phone = Column(String(50), nullable=True)
+    email = Column(String(255), nullable=True)
+    website = Column(String(500), nullable=True)
+    address = Column(String(500), nullable=True)
+    hidden = Column(Boolean, default=False)           # left out of every list
+    added = Column(Boolean, default=False)            # added by hand, not from permits
+    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_by = Column(String(255), default="")
+
+
 class UsageEvent(Base):
     """One API request: who made it, which endpoint, how it went. For the admin usage page."""
     __tablename__ = "usage_events"

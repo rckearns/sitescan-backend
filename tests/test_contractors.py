@@ -103,7 +103,7 @@ def test_roster_values_jobs_and_counts_open_work():
 async def _session_with(projects):
     engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     async with engine.begin() as conn:
-        await conn.run_sync(lambda c: Base.metadata.create_all(c, tables=[Project.__table__]))
+        await conn.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as s:
         for i, (contractor, value, days, address) in enumerate(projects):

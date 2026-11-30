@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import DirectoryEntry, Project, get_session_factory
+from app.services.contractor_edits import contractor_extras, load_edits
 from app.services.permit_sources import (
     CONTRACTOR_SOURCES, PARCEL_FIELDS, TRADE_PERMIT_SOURCES, is_residential_permit, market_for,
 )
@@ -384,6 +385,7 @@ TRADE_LABELS: dict[str, str] = {
     "demolition": "Demolition & Abatement",
     "fire-protection": "Fire Protection",
     "insulation": "Insulation",
+    "vendor": "Vendors & Suppliers",
     "general": "General / Unclassified",
 }
 
@@ -437,6 +439,44 @@ class LlrIndex:
 
 _llr_cache: dict[str, Any] = {"at": 0.0, "index": None}
 LLR_CACHE_SECONDS = 3600
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Admin edits
+# ──────────────────────────────────────────────────────────────────────────────
+# Corrections an admin made (contractor_edits table), by normalized name: display name,
+# trades, contact fields, notes, hidden, added. The async entry points below load them
+# (contractor_edits.load_edits) before building any list, so every view applies them.
+EDITS: dict[str, dict[str, Any]] = {}
+
+
+def edited_trades(key: str) -> list[str]:
+    e = EDITS.get(key) if EDITS else None
+    return [t for t in (e or {}).get("trades") or [] if t in TRADE_LABELS]
+
+
+def is_hidden(key: str) -> bool:
+    return bool(EDITS and (EDITS.get(key) or {}).get("hidden"))
+
+
+def display_name(key: str, name: str) -> str:
+    return ((EDITS.get(key) or {}).get("name") if EDITS else "") or name
+
+
+CONTACT_FIELDS = ("phone", "email", "website", "address")
+
+
+def merge_contact(contact: dict | None, key: str) -> dict | None:
+    """Looked-up contact details with the admin's changes: None keeps the looked-up value,
+    "" removes it, anything else replaces it."""
+    e = EDITS.get(key) if EDITS else None
+    if not e or all(e.get(f) is None for f in CONTACT_FIELDS):
+        return contact
+    c = dict(contact or {})
+    for f in CONTACT_FIELDS:
+        if e.get(f) is not None:
+            c[f] = e[f]
+    return c if any(c.get(f) for f in CONTACT_FIELDS) else None
 
 
 async def load_llr_index(session: AsyncSession) -> LlrIndex:
@@ -598,8 +638,10 @@ def _name_hint(name: str) -> str | None:
     return None
 
 
-def contractor_trades(name: str, licenses: list[dict]) -> list[str]:
+def contractor_trades(name: str, licenses: list[dict], use_edits: bool = True) -> list[str]:
     """Every trade a contractor works in; ["general"] for a GC or an unclassified firm.
+
+    0. An admin's recategorization (EDITS) wins over everything below.
 
     1. Trade words in the name win ("Hyman Plumbing" -> plumbing; "Pardee Heating & A/C
        Plumbing" -> hvac and plumbing).
@@ -609,6 +651,10 @@ def contractor_trades(name: str, licenses: list[dict]) -> list[str]:
        for MEP licenses, and a construction-manager license keeps it general.
     4. Lapsed trade licenses count only for a firm with no active one and no GC license.
     """
+    if use_edits and EDITS:
+        edited = edited_trades(normalize_name(name))
+        if edited:
+            return sorted(edited)
     named = [tid for tid, rx in _NAME_TRADE_PATTERNS if tid != "general" and rx.search(name)]
     if named:                      # "Pardee Heating & A/C Plumbing" -> hvac and plumbing
         return sorted(named)
@@ -678,20 +724,25 @@ SUB_TRADES = {
     "concrete": "Concrete", "framing": "Framing", "drywall-finishes": "Drywall, paint & finishes",
     "windows-doors": "Glass, windows & doors", "siding-exterior": "Siding & exterior",
     "grading-sitework": "Sitework & utilities", "insulation": "Insulation", "demolition": "Demolition",
-    "painting": "Painting", "other": "Other specialty",
+    "painting": "Painting", "vendor": "Vendors & suppliers", "other": "Other specialty",
 }
 TRADE_CATEGORIES = {k: SUB_TRADES[k] for k in ("electrical", "plumbing", "mechanical", "fire-sprinkler", "roofing", "painting")}
 _TRADE_TO_SUB = {"hvac": "mechanical", "fire-protection": "fire-sprinkler", "general": "other"}
 NOT_BUILDING_CATEGORIES = {"residential", "trade-permit", *TRADE_CATEGORIES}
 
 
-def sub_trades(name: str, licenses: list[dict]) -> list[str]:
-    """contractor_trades() in the sub lists' trade ids."""
+def to_sub_trades(trades: list[str]) -> list[str]:
+    """By-trade ids (TRADE_LABELS) in the sub lists' trade ids."""
     out = []
-    for t in contractor_trades(name, licenses):
+    for t in trades:
         t = _TRADE_TO_SUB.get(t, t)
         out.append(t if t in SUB_TRADES else "other")
     return list(dict.fromkeys(out))
+
+
+def sub_trades(name: str, licenses: list[dict]) -> list[str]:
+    """contractor_trades() in the sub lists' trade ids."""
+    return to_sub_trades(contractor_trades(name, licenses))
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -713,13 +764,16 @@ def roster_from(projects: list, llr: LlrIndex, *, trade: str | None = None, min_
 
     trade_roster: dict[str, list] = {}
     for norm, cdata in by_contractor.items():
+        if is_hidden(norm):
+            continue
         jobs = group_jobs(cdata["permits"])
         total = sum(j.value for j in jobs)
         if total < min_value:
             continue
-        display_name = max(cdata["names"], key=len)
+        permit_name = max(cdata["names"], key=len)
         licenses = llr.match(norm)
-        assigned_trades = contractor_trades(display_name, licenses)
+        assigned_trades = contractor_trades(permit_name, licenses)
+        shown_name = display_name(norm, permit_name)
         if trade:
             if trade not in assigned_trades:
                 continue
@@ -728,8 +782,8 @@ def roster_from(projects: list, llr: LlrIndex, *, trade: str | None = None, min_
         for assigned in assigned_trades:
             trade_roster.setdefault(assigned, []).append({
                 "key": norm,
-                "name": display_name,
-                "also_known_as": sorted(cdata["names"] - {display_name}),
+                "name": shown_name,
+                "also_known_as": sorted(cdata["names"] - {shown_name}),
                 "trade": assigned,
                 "permit_count": len(cdata["permits"]),
                 "job_count": len(jobs),
@@ -738,6 +792,20 @@ def roster_from(projects: list, llr: LlrIndex, *, trade: str | None = None, min_
                 "last_permit_date": max(dates).isoformat() if dates else None,
                 "licenses": licenses,
             })
+
+    # Companies an admin added by hand (vendors and others with no permits here).
+    if min_value <= 0:
+        for key, e in (EDITS or {}).items():
+            if not e.get("added") or e.get("hidden") or key in by_contractor:
+                continue
+            for assigned in edited_trades(key) or ["general"]:
+                if trade and assigned != trade:
+                    continue
+                trade_roster.setdefault(assigned, []).append({
+                    "key": key, "name": e.get("name") or key, "also_known_as": [], "trade": assigned,
+                    "permit_count": 0, "job_count": 0, "open_jobs": 0, "total_permit_value": 0.0,
+                    "last_permit_date": None, "licenses": [], "added": True,
+                })
 
     result: dict[str, Any] = {}
     for tid in sorted(trade_roster):
@@ -767,6 +835,7 @@ async def build_permit_trade_roster(trade: str | None = None, source: str | None
             conds.append(Project.source_id == source)
         projects = (await session.execute(select(Project).where(*conds))).scalars().all()
         llr = await load_llr_index(session)
+        await load_edits(session)
     return roster_from(projects, llr, trade=trade, min_value=min_value)
 
 
@@ -798,10 +867,13 @@ async def contractor_permits(key: str, session: AsyncSession | None = None) -> d
         return {"key": key, "permits": [], "total_value": 0, "permit_count": 0, "job_count": 0, "open_jobs": 0}
 
     async def run(db: AsyncSession) -> dict[str, Any]:
-        jobs = group_jobs(await _contractor_rows(db, key))
+        rows = await _contractor_rows(db, key)
+        jobs = group_jobs(rows)
         jobs.sort(key=lambda j: j.last_date or datetime.min, reverse=True)
         now = datetime.utcnow()
+        names = [n for p in rows for n in _names(p.contractor) if normalize_name(n) == key]
         return {
+            **await contractor_extras(db, key, max(names, key=len) if names else ""),
             "key": key,
             "permit_count": sum(len(j.permits) for j in jobs),
             "job_count": len(jobs),
@@ -846,7 +918,7 @@ def gc_leaderboard_from(projects: list, *, min_value: float, since: datetime | N
             continue
         gcs = job_gcs(job, llr)
         for key, name in job.names.items():
-            if key not in gcs:
+            if key not in gcs or is_hidden(key):
                 continue
             e = leaders.setdefault(key, {"key": key, "names": set(), "jobs": [], "categories": {}})
             e["names"].add(name)
@@ -861,7 +933,7 @@ def gc_leaderboard_from(projects: list, *, min_value: float, since: datetime | N
         dates = [j.last_date for j in jobs if j.last_date]
         out.append({
             "key": e["key"],
-            "name": max(e["names"], key=len),
+            "name": display_name(e["key"], max(e["names"], key=len)),
             "job_count": len(jobs),
             "total_value": sum(values),
             "median_value": _median(values),
@@ -883,6 +955,7 @@ async def gc_leaderboard(min_value: float = 1_000_000, days: int = 730, limit: i
             conds.append(Project.posted_date >= since - JOB_GAP)
         projects = (await db.execute(select(Project).where(*conds))).scalars().all()
         llr = await load_llr_index(db)
+        await load_edits(db)
     leaders = gc_leaderboard_from(projects, min_value=min_value, since=since,
                                   categories=set(categories or []) or None, llr=llr)
     return {"min_value": min_value, "days": days, "categories": categories or [],
@@ -943,17 +1016,20 @@ def aggregate_subs(links: list[tuple], llr: LlrIndex | None = None, per_trade: i
     llr = llr or LlrIndex({})
     residential = residential or {}
     trades: dict[str, dict[str, dict]] = {}
-    for job, trade, name, when in links:
+    for job, link_trade, name, when in links:
         key = normalize_name(name)
-        if not key or trade not in SUB_TRADES:
+        if not key or is_hidden(key):
             continue
-        e = trades.setdefault(trade, {}).setdefault(key, {
-            "key": key, "names": set(), "jobs": {}, "gcs": set(), "last_date": None})
-        e["names"].add(name)
-        e["jobs"][job.id] = job
-        e["gcs"].update(job.names[k] for k in job_gcs(job, llr))
-        if when and (e["last_date"] is None or when > e["last_date"]):
-            e["last_date"] = when
+        for trade in to_sub_trades(edited_trades(key)) or [link_trade]:
+            if trade not in SUB_TRADES:
+                continue
+            e = trades.setdefault(trade, {}).setdefault(key, {
+                "key": key, "names": set(), "jobs": {}, "gcs": set(), "last_date": None})
+            e["names"].add(name)
+            e["jobs"][job.id] = job
+            e["gcs"].update(job.names[k] for k in job_gcs(job, llr))
+            if when and (e["last_date"] is None or when > e["last_date"]):
+                e["last_date"] = when
     out = {}
     for trade, subs in trades.items():
         rows, hidden = [], 0
@@ -967,7 +1043,7 @@ def aggregate_subs(links: list[tuple], llr: LlrIndex | None = None, per_trade: i
             jobs = sorted(e["jobs"].values(), key=lambda j: j.value, reverse=True)
             rows.append({
                 "key": e["key"],
-                "name": max(e["names"], key=len),
+                "name": display_name(e["key"], max(e["names"], key=len)),
                 "job_count": len(jobs),
                 "job_value": sum(j.value for j in jobs),
                 "gcs": sorted(e["gcs"] - e["names"])[:6],
@@ -1018,6 +1094,8 @@ async def _with_contacts(trades: dict[str, Any], llr: LlrIndex) -> dict[str, Any
             market = market_for(r["jobs"][0]["source_id"]) if r["jobs"] else None
             r.update(contact_out(profiles.get(r["key"]), market, r["name"],
                                  licensed_in(market, llr.match(r["key"]))))
+            r["contact"] = merge_contact(r["contact"], r["key"])
+            r["notes"] = (EDITS.get(r["key"]) or {}).get("notes", "") if EDITS else ""
     return trades
 
 
@@ -1038,6 +1116,7 @@ async def subs_for_gc(key: str, include_residential: bool = False, per_trade: in
         trade = await _trade_permits(db, min(dates) - SUB_WINDOW_BEFORE) if dates else []
         llr = await load_llr_index(db)
         residential = await load_residential_index(db)
+        await load_edits(db)
     links = [l for l in link_subs(jobs, trade, llr) if normalize_name(l[2]) != key]
     trades = aggregate_subs(links, llr, per_trade=per_trade, residential=residential,
                             include_residential=include_residential)
@@ -1060,6 +1139,7 @@ async def proven_subs(min_value: float = 5_000_000, days: int = 1825, categories
         trade = await _trade_permits(db, (since - SUB_WINDOW_BEFORE) if since else None)
         llr = await load_llr_index(db)
         residential = await load_residential_index(db)
+        await load_edits(db)
     trades = aggregate_subs(link_subs(jobs, trade, llr), llr, per_trade=per_trade, residential=residential,
                             include_residential=include_residential)
     if contacts:

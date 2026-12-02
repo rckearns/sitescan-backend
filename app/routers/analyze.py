@@ -4,12 +4,14 @@ Generation/caching logic lives in app.services.parcel_analysis (shared with the
 nightly parcel-estimates job).
 """
 
+import json
 import logging
+import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_user
@@ -29,16 +31,33 @@ class ParcelPayload(BaseModel):
     parcel: dict[str, Any]
 
 
+# Changes on every deploy: cached responses are recomputed with the current pro forma code.
+_STARTED = str(int(time.time()))
+
+
 @router.get("/parcels/cached")
 async def cached_parcel_analyses(
-    tms: str = Query(..., description="Comma-separated TMS numbers"),
+    request: Request,
+    tms: str | None = Query(None, description="Comma-separated TMS numbers; leave out for every stored analysis"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return already-generated current-version analyses for the given parcels; never calls the AI.
+    """Return already-generated current-version analyses; never calls the AI.
 
+    Without `tms`, every stored analysis in one response (the Home page loads them all at
+    once rather than ~30 requests of 150), sent with an ETag so an unchanged set costs a 304.
     Stale (older-version) analyses are omitted so the client treats them as missing.
     """
+    if tms is None:
+        count, latest = (await db.execute(
+            select(func.count(ParcelAnalysis.id), func.max(ParcelAnalysis.updated_at)))).one()
+        etag = f'"{count}-{latest.timestamp() if latest else 0:.0f}-{_STARTED}"'
+        headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        rows = (await db.execute(select(ParcelAnalysis.tms, ParcelAnalysis.analysis))).all()
+        body = {"analyses": {t: refinalize(a) for t, a in rows if is_servable(a)}}
+        return Response(content=json.dumps(body, separators=(",", ":")), media_type="application/json", headers=headers)
     tms_list = [t.strip() for t in tms.split(",") if t.strip()][:500]
     if not tms_list:
         return {"analyses": {}}

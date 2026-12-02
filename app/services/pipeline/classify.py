@@ -21,7 +21,9 @@ logger = logging.getLogger("sitescan.pipeline")
 # v2: evidence required for construction type; is_building_project added.
 # v3: a building type the documents name (academic building, hospital, lab,
 #     medical office, parking garage) counts as evidence for non-wood.
-CLASSIFY_VERSION = 3
+# v4: county deeds (site purchases) are context, never construction value; the newest
+#     filing's program drives the estimate.
+CLASSIFY_VERSION = 4
 MODEL = "claude-haiku-4-5-20251001"
 MAX_TOKENS = 900
 MAX_INPUT_CHARS = 14000
@@ -33,7 +35,8 @@ CONSTRUCTION = ("non-wood", "wood", "unknown")
 
 SYSTEM_PROMPT = """You classify construction projects for a general contractor in Charleston, SC.
 You are given dated documents about ONE project: state budget approvals (JBRC/SFAA), state
-procurement ads (SCBO), and City of Charleston board agendas (BAR, Planning, TRC).
+procurement ads (SCBO), City of Charleston board agendas (BAR, Planning, TRC), research notes
+(public facts such as a design packet's numbers) and Charleston County deeds for the site.
 
 Respond with JSON only, exactly this shape:
 {
@@ -76,6 +79,10 @@ Rules:
   design-build, design-bid-build / sealed bid / IFB). An A/E ad's "Anticipated Project Delivery
   Method" counts as stated. Otherwise infer only with good reason, else "unknown".
 - estimated_construction_value: a stated construction cost/range or project estimate; else null.
+  A land or site purchase price (a county deed) is never the construction value. When the
+  newest filings or research notes give the program (keys, units, square feet, stories,
+  parking), estimate from that program, and let later filings supersede earlier ones.
+- A county deed showing the applicant bought the site means they control it: say so in the summary.
 - in_charleston_area: Charleston, Berkeley or Dorchester counties (Charleston, North Charleston,
   Mount Pleasant, Summerville, Goose Creek, the islands, etc.).
 """

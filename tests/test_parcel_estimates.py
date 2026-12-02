@@ -40,7 +40,7 @@ async def _make_factory():
     engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool,
                                  connect_args={"check_same_thread": False})
     async with engine.begin() as conn:
-        await conn.run_sync(lambda c: Base.metadata.create_all(c, tables=[ParcelAnalysis.__table__]))
+        await conn.run_sync(Base.metadata.create_all)
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
@@ -348,10 +348,14 @@ def test_endpoints_regenerate_stale_and_hide_stale_from_cache(monkeypatch):
     monkeypatch.setattr(analyze, "get_settings", lambda: SimpleNamespace(anthropic_api_key="test"))
     gen_calls = []
 
-    async def fake_generate(parcel, tms, api_key=None, client=None):
+    async def fake_generate(parcel, tms, api_key=None, client=None, **_):
         gen_calls.append(tms)
         return pa.finalize_analysis(json.loads(_ai_json()), pa.land_basis(parcel))
     monkeypatch.setattr(analyze, "generate_analysis", fake_generate)
+
+    async def no_county():   # the sale fallback must not reach the county service in tests
+        return []
+    monkeypatch.setattr("app.services.parcels.fetch_home_parcel_features", no_county)
 
     async def go():
         sf = await _make_factory()

@@ -36,13 +36,16 @@ class ParcelContext:
     project: str = ""               # the filed project, as text for the prompt
     project_key: str = ""
     project_title: str = ""
+    owner: str = ""                 # an admin's owner and notes (parcel_edits.owner_context)
 
     @property
     def inputs_key(self) -> str:
-        if not self.sale and not self.project:
+        if not self.sale and not self.project and not self.owner:
             return ""
         sale = f"{self.sale['price']:.0f}|{self.sale['date']}" if self.sale else ""
-        return hashlib.sha1(f"{sale}\n{self.project}".encode()).hexdigest()[:16]
+        # The owner part is added only when present, so keys made before it existed still match.
+        owner = f"\n{self.owner}" if self.owner else ""
+        return hashlib.sha1(f"{sale}\n{self.project}{owner}".encode()).hexdigest()[:16]
 
 
 def tms_digits(tms) -> str:
@@ -70,8 +73,12 @@ def project_text(project: PipelineProject, events: list) -> str:
 
 async def load_contexts(db: AsyncSession, parcels: list[dict]) -> dict[str, ParcelContext]:
     """ParcelContext for each parcel (dicts of county properties), by TMS."""
+    from app.services.parcel_edits import load_parcel_edits, owner_context
     by_key = {f"BOARD:{tms_digits(p.get('TMS'))}": str(p.get("TMS")) for p in parcels if tms_digits(p.get("TMS"))}
     out = {str(p.get("TMS")): ParcelContext(sale=last_sale(p)) for p in parcels if p.get("TMS")}
+    edits = await load_parcel_edits(db)
+    for tms, ctx in out.items():
+        ctx.owner = owner_context(edits.get(tms))
     if not by_key:
         return out
     projects = (await db.execute(

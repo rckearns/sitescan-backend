@@ -234,14 +234,17 @@ async def home_parcels(request: Request, user: User = Depends(get_current_user))
     from `/map/parcels`. The ranked JSON is built once per parcel-list refresh and
     sent with an ETag, so browsers that already have it get a 304 instead of ~1.7 MB.
     """
+    from app.services.parcel_edits import apply_edits, edits_version, load_parcel_edits
     try:
         features = await fetch_home_parcel_features()
     except httpx.HTTPError as e:
         raise HTTPException(status_code=502, detail=f"County parcel request failed: {e}")
-    if _home_body["source"] is not features:
-        body = json.dumps({"type": "FeatureCollection", "features": ranked_home_parcels(features)},
-                          separators=(",", ":")).encode()
-        _home_body.update(source=features, body=body, etag=f'"{hashlib.sha256(body).hexdigest()[:32]}"')
+    edits = await load_parcel_edits()
+    if _home_body["source"] is not features or _home_body.get("edits") != edits_version():
+        listed = ranked_home_parcels(apply_edits(features, edits))
+        body = json.dumps({"type": "FeatureCollection", "features": listed}, separators=(",", ":")).encode()
+        _home_body.update(source=features, edits=edits_version(), body=body,
+                          etag=f'"{hashlib.sha256(body).hexdigest()[:32]}"')
     headers = {"ETag": _home_body["etag"], "Cache-Control": "private, no-cache"}
     if request.headers.get("if-none-match") == _home_body["etag"]:
         return Response(status_code=304, headers=headers)
@@ -255,19 +258,27 @@ async def lookup_home_parcel(
 ):
     """Any Charleston County parcel by address, parcel ID or owner. `listed` says whether it's
     on the underutilized list; `REASON` explains why not."""
+    from app.services.parcel_edits import apply_edits, edit_props, load_parcel_edits
     from app.services.parcels import lookup_parcels
     try:
         features = await lookup_parcels(q)
     except httpx.HTTPError as e:
         raise HTTPException(status_code=502, detail=f"County parcel request failed: {e}")
+    edits = await load_parcel_edits()
     try:
-        listed = {f["properties"]["TMS"] for f in ranked_home_parcels(await fetch_home_parcel_features())}
+        listed = {f["properties"]["TMS"] for f in ranked_home_parcels(apply_edits(await fetch_home_parcel_features(), edits))}
     except httpx.HTTPError:
         listed = set()
     for f in features:
-        f["properties"]["LISTED"] = f["properties"]["TMS"] in listed
-        if f["properties"]["LISTED"]:
-            f["properties"].pop("REASON", None)
+        props = f["properties"]
+        e = edits.get(props["TMS"])
+        if e:
+            props.update(edit_props(e))
+        props["LISTED"] = props["TMS"] in listed
+        if props["LISTED"]:
+            props.pop("REASON", None)
+        elif e and e["hidden"]:
+            props["REASON"] = "Hidden by an admin" + (f": {e['notes']}" if e["notes"] else ".")
     return {"type": "FeatureCollection", "features": features}
 
 

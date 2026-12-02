@@ -517,6 +517,22 @@ class CachedPayload(Base):
     fetched_at = Column(DateTime, default=datetime.utcnow)
 
 
+class ParcelEdit(Base):
+    """An admin's notes on a development-opportunity parcel: who the owner really is (the county
+    shows LLC names), what kind of owner, free notes, and whether to hide it. Everyone sees them;
+    the parcel analysis reads them too."""
+    __tablename__ = "parcel_edits"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tms = Column(String(20), nullable=False, unique=True, index=True)
+    owner_label = Column(String(255), default="")     # e.g. "Greystar" for 445 MEETING QOZ OWNER LLC
+    owner_type = Column(String(30), default="")       # parcel_edits.OWNER_TYPES
+    notes = Column(Text, default="")
+    hidden = Column(Boolean, default=False)           # left off the opportunity list
+    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_by = Column(String(255), default="")
+
+
 class ParcelAnalysis(Base):
     """Cached AI analysis for a parcel (keyed by TMS)."""
     __tablename__ = "parcel_analyses"

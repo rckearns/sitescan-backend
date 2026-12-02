@@ -205,6 +205,8 @@ def build_prompt(parcel: dict, zoning: Optional[dict] = None, context: Optional[
     assessed_line = (f"not assessed (tax-exempt owner); estimated ${estimated:,.0f} from assessed land nearby"
                      if parcel.get("EXEMPT") else f"${assessed or land:,.0f}")
     project = f"\n\n{context.project}" if context and context.project else ""
+    if context and context.owner:
+        project = f"\n\n{context.owner}{project}"
     land_note = (f"The pro forma will use ${land:,.0f}, the price the current owner paid, as the land cost."
                  if sale else f"The pro forma will use ${land:,.0f} as the land cost.")
 
@@ -222,7 +224,7 @@ Improvement Ratio: {round(imp / total * 100) if total else 0}% (lower = more opp
 
 {describe_zoning(zoning)}{project}
 
-{land_note} Give 2-3 scenarios that fit this zoning{", the first being the project on file" if project else ""}."""
+{land_note} Give 2-3 scenarios that fit this zoning{", the first being the project on file" if context and context.project else ""}."""
 
 
 def is_current(analysis: Any, inputs_key: Optional[str] = None) -> bool:
@@ -594,6 +596,10 @@ async def _run_job_body(summary, top_n, concurrency, fetch_features, client, ses
     logger.info("=== Parcel estimates job starting ===")
     features = await fetch_features()
     summary["fetched"] = len(features)
+    # Parcels an admin hid aren't analyzed; the others carry the admin's owner and notes.
+    from app.services.parcel_edits import apply_edits, load_parcel_edits
+    async with session_factory() as session:
+        features = apply_edits(features, await load_parcel_edits(session, force=True))
     # Parcels with a recent new-construction permit aren't opportunities (the
     # assessor just hasn't caught up); don't spend AI calls on them.
     ranked = [p for p in rank_parcels(features) if not p.get("CONSTRUCTION")]

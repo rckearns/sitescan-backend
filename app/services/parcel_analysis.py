@@ -22,7 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models.database import ParcelAnalysis, get_session_factory
-from app.services.parcels import fetch_home_parcel_features, rank_parcels, _js_parse_float
+from app.services.parcel_context import ParcelContext, load_context, load_contexts
+from app.services.parcels import fetch_home_parcel_features, last_sale, rank_parcels, _js_parse_float
 from app.services.zoning import describe_zoning, lookup_parcel_zoning
 from app.services.ai_text import response_text
 
@@ -37,6 +38,8 @@ logger = logging.getLogger("sitescan.parcel_analysis")
 #     hold (NOI / cap rate); the pro forma adds construction financing and land carry
 #     during approvals, and reports break-even values. v3 analyses are still served,
 #     recomputed with financing, until regenerated.
+#     Analyses also carry `inputs_key` (parcel_context): when the parcel's recent sale or
+#     its filed project changes, the analysis is regenerated.
 ANALYSIS_VERSION = 4
 SERVABLE_VERSIONS = (3, 4)
 
@@ -60,6 +63,8 @@ ZONING_FITS = ("by_right", "needs_approval", "not_allowed")
 
 JOB_TOP_N = 50
 JOB_CONCURRENCY = 3
+# Stored analyses outside the top N whose sale or filed project changed, regenerated per run.
+JOB_REFRESH_LIMIT = 25
 # Arbitrary constant key for pg_try_advisory_lock so only one replica runs the job.
 _JOB_LOCK_KEY = 7_324_115_002
 
@@ -87,6 +92,7 @@ Respond with valid JSON matching exactly this structure:
       "description": "2-3 sentences on why this use fits and market demand",
       "zoning_fit": "by_right | needs_approval | not_allowed",
       "if_rezoned": false,
+      "as_proposed": false,
       "zoning_notes": "One sentence: what the zoning allows for this scenario and what approvals it needs",
       "assumptions": {
         "exit": "hold | sell",
@@ -133,18 +139,47 @@ Rules:
   per saleable SF in this submarket; selling_cost_pct = commissions and closing as a fraction (about
   0.06). Leave stabilized_noi and cap_rate 0.
 - Use whole numbers for gross_sf, units, hard_cost_psf, stabilized_noi, saleable_sf, sale_price_psf and build_months.
+- If the prompt includes a "Project on file" section, the site already has a project before the
+  City. Make the FIRST scenario that project as filed: set "as_proposed": true, name it
+  "As proposed: <project name>", and take its use, size (keys, units, gross SF, stories) and
+  parking from the newest filing or research note that states them; later filings and notes
+  supersede earlier ones. Infer only what the filings don't state, and say which numbers are
+  inferred in its description. Its zoning_fit reflects the approvals it has or still needs. The
+  other scenarios are alternatives; all have "as_proposed": false.
+- If the prompt says the current owner bought the site, write the summary from that owner's
+  point of view (they control the site and paid that price); do not describe it as available.
 - Be realistic, not optimistic: it is fine for a scenario not to pencil.
 Respond with the JSON object only."""
 
 
 def land_basis(parcel: dict) -> int:
-    """Land acquisition basis: appraised land value (LAND_APPR), else total appraisal (APPRVAL),
-    else for a $0-assessed exempt lot the estimate from nearby assessed land (LAND_EST)."""
+    """Land acquisition basis: what the current owner paid when the last deed is a recent real
+    sale (parcels.last_sale), else appraised land value (LAND_APPR), else total appraisal
+    (APPRVAL), else for a $0-assessed exempt lot the estimate from nearby assessed land (LAND_EST)."""
+    sale = last_sale(parcel)
+    if sale:
+        return int(round(sale["price"]))
     return int(round(_js_parse_float(parcel.get("LAND_APPR")) or _js_parse_float(parcel.get("APPRVAL"))
                      or _js_parse_float(parcel.get("LAND_EST"))))
 
 
-def build_prompt(parcel: dict, zoning: Optional[dict] = None) -> str:
+def land_basis_source(parcel: dict) -> str:
+    """"sale" (price the owner paid), "assessor" or "estimate" (exempt lot, from nearby land)."""
+    if last_sale(parcel):
+        return "sale"
+    if _js_parse_float(parcel.get("LAND_APPR")) or _js_parse_float(parcel.get("APPRVAL")):
+        return "assessor"
+    return "estimate"
+
+
+def _fmt_date(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).strftime("%B %-d, %Y")
+    except ValueError:
+        return iso
+
+
+def build_prompt(parcel: dict, zoning: Optional[dict] = None, context: Optional[ParcelContext] = None) -> str:
     addr = " ".join(filter(None, [str(parcel.get("HOUSE") or ""), str(parcel.get("STREET") or "")])).strip()
     if not addr:
         addr = "No street address (parcel only)"
@@ -159,6 +194,19 @@ def build_prompt(parcel: dict, zoning: Optional[dict] = None) -> str:
     acres_line = f"\nLot Size: {acres:.2f} acres ({acres * 43560:,.0f} SF)" if acres else ""
     city = parcel.get("CITY")
     city_line = f"\nMunicipality: {city}" if city else ""
+    sale = last_sale(parcel)
+    sale_line = ""
+    if sale:
+        deed = f" (deed {sale['deed']})" if sale.get("deed") else ""
+        sale_line = (f"\nLast Sale: ${sale['price']:,.0f} on {_fmt_date(sale['date'])}{deed}. "
+                     "The current owner already bought and controls the site.")
+    assessed = _js_parse_float(parcel.get("LAND_APPR")) or _js_parse_float(parcel.get("APPRVAL"))
+    estimated = _js_parse_float(parcel.get("LAND_EST")) or land
+    assessed_line = (f"not assessed (tax-exempt owner); estimated ${estimated:,.0f} from assessed land nearby"
+                     if parcel.get("EXEMPT") else f"${assessed or land:,.0f}")
+    project = f"\n\n{context.project}" if context and context.project else ""
+    land_note = (f"The pro forma will use ${land:,.0f}, the price the current owner paid, as the land cost."
+                 if sale else f"The pro forma will use ${land:,.0f} as the land cost.")
 
     return f"""Analyze this Charleston County, SC commercial parcel:
 
@@ -166,20 +214,27 @@ Address: {addr}
 TMS: {tms}{city_line}
 Current Use: {genuse}
 Owner: {owner}
-Land Value (assessor): {f"not assessed (tax-exempt owner); estimated ${land:,.0f} from assessed land nearby" if parcel.get("EXEMPT") else f"${land:,.0f}"}
+Land Value (assessor): {assessed_line}{sale_line}
 Improvements Value: ${imp:,.0f}
 Total Appraised Value: ${total:,.0f}
 Year Built: {yr}{acres_line}
 Improvement Ratio: {round(imp / total * 100) if total else 0}% (lower = more opportunity)
 
-{describe_zoning(zoning)}
+{describe_zoning(zoning)}{project}
 
-The pro forma will use ${land:,.0f} as the land cost. Give 2-3 scenarios that fit this zoning."""
+{land_note} Give 2-3 scenarios that fit this zoning{", the first being the project on file" if project else ""}."""
 
 
-def is_current(analysis: Any) -> bool:
-    """True if a stored analysis was generated with the current schema/prompt version."""
-    return isinstance(analysis, dict) and analysis.get("version") == ANALYSIS_VERSION
+def is_current(analysis: Any, inputs_key: Optional[str] = None) -> bool:
+    """True if a stored analysis was generated with the current schema/prompt version and,
+    when `inputs_key` is given, from the parcel's current sale and filed project."""
+    return (isinstance(analysis, dict) and analysis.get("version") == ANALYSIS_VERSION
+            and (inputs_key is None or (analysis.get("inputs_key") or "") == inputs_key))
+
+
+def inputs_changed(analysis: Any, inputs_key: str) -> bool:
+    """A stored analysis predates the parcel's current sale or filed project."""
+    return isinstance(analysis, dict) and (analysis.get("inputs_key") or "") != inputs_key
 
 
 def _num(v: Any) -> Optional[float]:
@@ -316,6 +371,7 @@ def finalize_analysis(analysis: dict, basis: int, zoning: Optional[dict] = None,
         fit = str(s.get("zoning_fit") or "").strip().lower().replace(" ", "_")
         s["zoning_fit"] = fit if fit in ZONING_FITS else "needs_approval"
         s["if_rezoned"] = s.get("if_rezoned") is True
+        s["as_proposed"] = s.get("as_proposed") is True and not s["if_rezoned"]
         if s["if_rezoned"]:
             s["zoning_fit"] = "not_allowed"     # never recommended; carried 24 months of approvals
         assumptions = s.get("assumptions")
@@ -386,6 +442,7 @@ async def generate_analysis(
     api_key: Optional[str] = None,
     client: Optional[Any] = None,
     zoning_lookup: Optional[Callable[[dict, str], Awaitable[Optional[dict]]]] = None,
+    context: Optional[ParcelContext] = None,
 ) -> dict:
     """Look up zoning, call Claude for one parcel and return a finalized current-version analysis.
 
@@ -397,7 +454,7 @@ async def generate_analysis(
     model = model_name()
     if client is None:
         client = anthropic.AsyncAnthropic(api_key=api_key or get_settings().anthropic_api_key)
-    prompt = build_prompt(parcel, zoning)
+    prompt = build_prompt(parcel, zoning, context)
     # One retry: overloads and the odd malformed or cut-off answer usually clear on a second try.
     for attempt in range(1, ATTEMPTS + 1):
         try:
@@ -424,6 +481,11 @@ async def generate_analysis(
             raise AnalysisInvalidJSON("AI returned invalid response") from e
     analysis["model"] = model
     analysis["rezoning_checked"] = REZONING_PROMPT_REV
+    analysis["land_basis_source"] = land_basis_source(parcel)
+    analysis["last_sale"] = last_sale(parcel)
+    analysis["project_on_file"] = ({"key": context.project_key, "title": context.project_title}
+                                   if context and context.project else None)
+    analysis["inputs_key"] = context.inputs_key if context else ParcelContext(sale=last_sale(parcel)).inputs_key
     return finalize_analysis(analysis, land_basis(parcel), zoning)
 
 
@@ -541,13 +603,24 @@ async def _run_job_body(summary, top_n, concurrency, fetch_features, client, ses
     summary["top"] = len(top)
 
     tms_list = [str(p["TMS"]) for p in top]
+    props_list = [(f or {}).get("properties") or {} for f in features]
+    by_tms = {str(p["TMS"]): p for p in props_list if p.get("TMS")}
     async with session_factory() as session:
         rows = (await session.execute(
             select(ParcelAnalysis.tms, ParcelAnalysis.analysis).where(ParcelAnalysis.tms.in_(tms_list))
         )).all() if tms_list else []
-    current = {tms for tms, analysis in rows if is_current(analysis)}
+        # Stored analyses for any listed parcel: regenerate those whose sale or filed project changed.
+        stored = (await session.execute(select(ParcelAnalysis.tms, ParcelAnalysis.analysis))).all()
+        stale_others = [by_tms[t] for t, a in stored if t in by_tms and t not in tms_list and is_servable(a)]
+        contexts = await load_contexts(session, top + stale_others)
+    key = lambda p: contexts[str(p["TMS"])].inputs_key if str(p["TMS"]) in contexts else ""
+    current = {tms for tms, analysis in rows if is_current(analysis, key(by_tms.get(tms, {"TMS": tms})))}
     todo = [p for p in top if str(p["TMS"]) not in current]
     summary["already_current"] = len(top) - len(todo)
+    stored_by_tms = dict(stored)
+    changed = [p for p in stale_others if inputs_changed(stored_by_tms[str(p["TMS"])], key(p))]
+    summary["inputs_changed"] = len(changed)
+    todo += changed[:JOB_REFRESH_LIMIT]
     summary["to_generate"] = len(todo)
 
     if client is None:
@@ -561,11 +634,11 @@ async def _run_job_body(summary, top_n, concurrency, fetch_features, client, ses
                 # Re-check: a user request or another replica may have filled it meanwhile.
                 async with session_factory() as session:
                     row = await get_analysis_row(session, tms)
-                    if row is not None and is_current(row.analysis):
+                    if row is not None and is_current(row.analysis, key(parcel)):
                         summary["already_current"] += 1
                         summary["to_generate"] -= 1
                         return
-                analysis = await generate_analysis(parcel, tms, client=client)
+                analysis = await generate_analysis(parcel, tms, client=client, context=contexts.get(tms))
                 async with session_factory() as session:
                     await save_analysis(session, tms, parcel, analysis)
                     await session.commit()

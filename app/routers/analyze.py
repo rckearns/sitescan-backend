@@ -17,8 +17,9 @@ from app.config import get_settings
 from app.models.database import ParcelAnalysis, User, get_db
 from app.services.parcel_analysis import (
     AnalysisError, AnalysisInvalidJSON, generate_analysis, get_analysis_row,
-    is_servable, refinalize, save_analysis,
+    inputs_changed, is_servable, refinalize, save_analysis,
 )
+from app.services.parcel_context import load_context
 
 logger = logging.getLogger("sitescan.analyze")
 router = APIRouter(prefix="/analyze", tags=["analyze"])
@@ -45,6 +46,26 @@ async def cached_parcel_analyses(
     return {"analyses": {row.tms: refinalize(row.analysis) for row in result.scalars().all() if is_servable(row.analysis)}}
 
 
+SALE_FIELDS = ("SALE_PRICE", "SALE_DATE", "DEED_BOOK")
+
+
+async def _with_sale_fields(parcel: dict) -> dict:
+    """The parcel's last deed from the server's county data when the client sent a parcel
+    without it (an old page, or the city-layer fallback), so the analysis sees the same
+    sale whichever way it was requested."""
+    if "SALE_PRICE" in parcel:
+        return parcel
+    try:
+        from app.services.parcels import fetch_home_parcel_features
+        for f in await fetch_home_parcel_features():
+            props = f.get("properties") or {}
+            if str(props.get("TMS")) == str(parcel.get("TMS")):
+                return {**parcel, **{k: props[k] for k in SALE_FIELDS if k in props}}
+    except Exception as e:     # the analysis still works from the assessor's numbers
+        logger.warning(f"Sale lookup for TMS {parcel.get('TMS')} failed: {e}")
+    return parcel
+
+
 @router.post("/parcel/{tms}")
 async def analyze_parcel(
     tms: str,
@@ -53,9 +74,13 @@ async def analyze_parcel(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Return cached AI analysis for a parcel, generating it if missing or stale."""
+    """Return cached AI analysis for a parcel, generating it if missing or stale, or if the
+    parcel's recent sale or the project filed for it changed since it was made."""
+    parcel = await _with_sale_fields({**payload.parcel, "TMS": payload.parcel.get("TMS") or tms})
+    context = await load_context(db, parcel)
     cached = await get_analysis_row(db, tms)
-    if cached is not None and is_servable(cached.analysis) and refresh is not True:
+    if (cached is not None and is_servable(cached.analysis) and refresh is not True
+            and not inputs_changed(cached.analysis, context.inputs_key)):
         return {"tms": tms, "cached": True, "analysis": refinalize(cached.analysis)}
 
     settings = get_settings()
@@ -63,11 +88,11 @@ async def analyze_parcel(
         raise HTTPException(status_code=503, detail="AI analysis not configured")
 
     try:
-        analysis = await generate_analysis(payload.parcel, tms, api_key=settings.anthropic_api_key)
+        analysis = await generate_analysis(parcel, tms, api_key=settings.anthropic_api_key, context=context)
     except AnalysisInvalidJSON:
         raise HTTPException(status_code=502, detail="AI returned invalid response")
     except AnalysisError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
-    stored = await save_analysis(db, tms, payload.parcel, analysis)
+    stored = await save_analysis(db, tms, parcel, analysis)
     return {"tms": tms, "cached": stored is not analysis, "analysis": refinalize(stored)}

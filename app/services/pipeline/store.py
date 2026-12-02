@@ -14,7 +14,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import PipelineEventRow, PipelineProject
-from app.services.pipeline.events import NOTE_SOURCE, STAGES, PipelineEvent
+from app.services.pipeline.events import DEED_SOURCE, NOTE_SOURCE, STAGES, PipelineEvent
 
 # When several documents state a delivery method, the main-project methods win
 # over a design-bid-build enabling package.
@@ -188,15 +188,19 @@ async def refresh_rollup(db: AsyncSession, project_id: int) -> None:
     )).scalars().all()
     if not events:
         return
-    dated = sorted([e for e in events if e.event_date], key=lambda e: e.event_date)
-    latest = dated[-1] if dated else events[-1]
+    # County deeds (an old sale of the site) add a fact but never set the stage,
+    # title or the project's first/last dates.
+    timeline = [e for e in events if e.source != DEED_SOURCE] or events
+    dated = sorted([e for e in timeline if e.event_date], key=lambda e: e.event_date)
+    latest = dated[-1] if dated else timeline[-1]
 
     # Research notes add facts but never move the stage: it comes from the
     # newest document event (or the newest note if a project has only notes).
-    documents = [e for e in dated if e.source != NOTE_SOURCE] or [e for e in events if e.source != NOTE_SOURCE]
+    facts = (NOTE_SOURCE, DEED_SOURCE)
+    documents = [e for e in dated if e.source not in facts] or [e for e in timeline if e.source not in facts]
     stage_src = documents[-1] if documents else latest
 
-    by_date = sorted(events, key=lambda e: (e.event_date is None, e.event_date or datetime.min))
+    by_date = sorted(timeline, key=lambda e: (e.event_date is None, e.event_date or datetime.min))
     pip_events = [e for e in by_date if (e.extra or {}).get("pip_number")]
     note_events = [e for e in by_date if e.source == NOTE_SOURCE]
     # Newest official name wins; otherwise a curated note title beats agenda text.

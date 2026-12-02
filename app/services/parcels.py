@@ -93,6 +93,7 @@ _C = "SDE.CAMA."
 COUNTY_OUT_FIELDS = ",".join([
     _P + "PID", _C + "OWNER1", _C + "PROP_ST_NO", _C + "PROP_ST_NAME", _C + "PROP_CITY",
     _C + "CLASS_CODE", _C + "LAND_APPR", _C + "IMP_APPR", _C + "APPRAISAL", _P + "ACRES_CAL",
+    _C + "SALE_PRICE", _C + "DOC_DATE", _C + "RECORDED_DATE", _C + "DEED_BOOK_PAGE",
 ])
 COUNTY_PAGE_SIZE = 1000   # the service's maxRecordCount
 COUNTY_MAX_PAGES = 30     # safety stop (~4.4k rows today)
@@ -158,6 +159,41 @@ def _centroid(geometry: Optional[dict]) -> Optional[list[float]]:
     return [sum(c[0] for c in ring) / len(ring), sum(c[1] for c in ring) / len(ring)]
 
 
+# A deed counts as a real purchase (not a $5 transfer between related entities) at this price
+# or more, and is recent enough to be the owner's land basis within SALE_BASIS_YEARS.
+MIN_SALE_PRICE = 50_000
+SALE_BASIS_YEARS = 10
+
+
+def _epoch_date(v: Any) -> str:
+    """ArcGIS date (epoch milliseconds) -> 'YYYY-MM-DD'; '' if missing."""
+    from datetime import datetime, timezone
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return ""
+    try:
+        return datetime.fromtimestamp(v / 1000, tz=timezone.utc).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def last_sale(props: dict, today=None) -> Optional[dict]:
+    """The parcel's last deed when it was a real purchase within SALE_BASIS_YEARS:
+    {"price", "date", "deed"}; else None."""
+    from datetime import date
+    price = _js_parse_float(props.get("SALE_PRICE"))
+    when = str(props.get("SALE_DATE") or "")
+    if price < MIN_SALE_PRICE or not when:
+        return None
+    try:
+        sold = date.fromisoformat(when)
+    except ValueError:
+        return None
+    today = today or date.today()
+    if (today - sold).days > SALE_BASIS_YEARS * 365.25:
+        return None
+    return {"price": price, "date": when, "deed": str(props.get("DEED_BOOK") or "")}
+
+
 def county_feature_to_parcel(feat: dict) -> Optional[dict]:
     """County ProVal feature → GeoJSON Point feature with the property names the app uses."""
     a = (feat or {}).get("properties") or {}
@@ -190,6 +226,10 @@ def county_feature_to_parcel(feat: dict) -> Optional[dict]:
             "IMP_APPR": imp,
             "APPRVAL": a.get(_C + "APPRAISAL") or (land + imp),
             "GISACRES": a.get(_P + "ACRES_CAL"),
+            # Last deed: price, document date (the sale; recorded date if missing) and book-page.
+            "SALE_PRICE": a.get(_C + "SALE_PRICE") or 0,
+            "SALE_DATE": _epoch_date(a.get(_C + "DOC_DATE")) or _epoch_date(a.get(_C + "RECORDED_DATE")),
+            "DEED_BOOK": _clean(a.get(_C + "DEED_BOOK_PAGE")),
             "LON": round(center[0], 6),
             "LAT": round(center[1], 6),
             "SOURCE": "charleston-county",
@@ -356,8 +396,9 @@ def merge_parcel_pieces(features: list[dict]) -> list[dict]:
 # v2: features carry CONSTRUCTION (recent new-construction permits).
 # v3: multi-piece parcels merged, token-value lots dropped, stricter construction flags.
 # v4: parking lots (class 460) and $0-assessed exempt lots on the Peninsula.
+# v5: last deed (SALE_PRICE, SALE_DATE, DEED_BOOK).
 # Bumping the key makes the first request after deploy rebuild the saved copy.
-HOME_PAYLOAD_KEY = "home-parcels:charleston-county:v4"
+HOME_PAYLOAD_KEY = "home-parcels:charleston-county:v5"
 
 
 async def _load_saved_features() -> tuple:
@@ -596,6 +637,29 @@ def why_not_listed(raw_attrs: dict, props: dict) -> Optional[str]:
     if score < MIN_OPPORTUNITY_SCORE:
         return f"Only {score}% underutilized; the list starts at {MIN_OPPORTUNITY_SCORE}%."
     return None
+
+
+async def fetch_parcels_by_tms(tms_list: list[str], batch: int = 100) -> dict[str, dict]:
+    """County parcel properties for these parcel numbers (any class), by TMS. No geometry
+    needed, but county_feature_to_parcel wants a centroid, so a coarse one is fetched."""
+    wanted = sorted({re.sub(r"\D", "", t) for t in tms_list if re.sub(r"\D", "", t or "")})
+    out: dict[str, dict] = {}
+    state: dict = {}
+    async with httpx.AsyncClient(timeout=COUNTY_DIRECT_TIMEOUT) as client:
+        for i in range(0, len(wanted), batch):
+            ids = ",".join(f"'{t}'" for t in wanted[i:i + batch])
+            data = await _county_page(client, {
+                "where": f"{_P}PID IN ({ids})", "outFields": COUNTY_OUT_FIELDS, "returnGeometry": "true",
+                "outSR": "4326", "maxAllowableOffset": "0.001", "geometryPrecision": "5",
+                "resultRecordCount": str(COUNTY_PAGE_SIZE), "f": "geojson",
+            }, state)
+            if "error" in data:
+                raise httpx.HTTPError(f"County parcel service error: {data['error']}")
+            for raw in data.get("features") or []:
+                feat = county_feature_to_parcel(raw)
+                if feat:
+                    out[feat["properties"]["TMS"]] = feat["properties"]
+    return out
 
 
 async def lookup_parcels(query: str, limit: int = 10) -> list[dict]:

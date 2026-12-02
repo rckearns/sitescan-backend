@@ -32,6 +32,8 @@ DELIVERY_METHODS = ("cmr", "design-build", "qualifications", "design-bid-build",
 # that no polled document carries). Notes add to a project's timeline and AI
 # summary but never move its stage; see store.refresh_rollup.
 NOTE_SOURCE = "intel"
+# Source name for county deeds on a board project's parcel (pipeline/deeds.py).
+DEED_SOURCE = "deed"
 
 
 @dataclass

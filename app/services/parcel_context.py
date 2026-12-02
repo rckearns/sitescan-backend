@@ -24,7 +24,7 @@ from app.models.database import PipelineEventRow, PipelineProject
 from app.services.parcels import last_sale
 
 PROJECT_TEXT_LIMIT = 5000
-EVENT_TEXT_LIMIT = 900
+EVENT_TEXT_LIMIT = 2500   # a packet item carries the submittal's data block (~1,500 characters)
 MAX_EVENTS = 12
 
 _SOURCE_NAMES = {"board": "City board agenda", "intel": "Research note", "deed": "County deed"}

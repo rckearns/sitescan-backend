@@ -43,3 +43,15 @@ def test_unassessed_commercial_lots_are_fetched_like_exempt_ones():
     assert P.why_not_listed(raw["properties"], props) is None
     res = dict(raw["properties"], **{P._C + "CLASS_CODE": "905 - VAC-RES-LOT"})
     assert "Not yet assessed" in P.why_not_listed(res, P.county_feature_to_parcel({**raw, "properties": res})["properties"])
+
+
+def test_hand_excluded_parcel_is_never_listed():
+    from app.services import parcels as P2
+    lot = {"TMS": "5170000118", "OWNER": "PATRIOT'S POINT DEVELOPMENT AUTHORITY", "CLASS_CODE": "952",
+           "GENUSE": "Vacant Commercial", "LAND_APPR": 8835901, "IMP_APPR": 0, "APPRVAL": 8835901, "GISACRES": 12.48}
+    other = dict(lot, TMS="5170000038", OWNER="FERRY WHARF LLC", LAND_APPR=1969341, APPRVAL=1969341)
+    feats = [{"type": "Feature", "geometry": None, "properties": p} for p in (lot, other)]
+    assert [p["TMS"] for p in P2.rank_parcels(feats)] == ["5170000038"]
+    assert [f["properties"]["TMS"] for f in P2.ranked_home_parcels(feats)] == ["5170000038"]
+    reason = P2.why_not_listed({P2._C + "CLASS_CODE": "952 - VAC-COMM-LOT"}, lot)
+    assert "Patriots Annex" in reason

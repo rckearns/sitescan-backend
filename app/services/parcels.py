@@ -28,6 +28,15 @@ PARCEL_OUT_FIELDS = "TMS,PARCELID,OWNER,STREET,HOUSE,GENUSE,YRBUILT,APPRVAL,IMP_
 
 MIN_OPPORTUNITY_SCORE = 55
 
+# Parcels taken off the list by hand, by TMS, with the reason the parcel lookup shows.
+EXCLUDED_PARCELS = {
+    # 12.48 ac at Patriots Point, Mount Pleasant: state land, assessed (so taxed to a tenant)
+    # though the authority's other land is exempt; very likely part of the 99-year Patriots
+    # Annex ground lease to Michael Bennett's Patriots Annex, LLC (approved by the state 2017).
+    "5170000118": ("State land owned by the Patriots Point Development Authority, very likely part of "
+                   "the Patriots Annex ground lease to Patriots Annex, LLC (Bennett); not for sale."),
+}
+
 
 def build_parcel_query_params(
     west: float, south: float, east: float, north: float,
@@ -567,6 +576,8 @@ def rank_parcels(features: list[dict], min_score: int = MIN_OPPORTUNITY_SCORE) -
     scored = []
     for feat in features:
         props = (feat or {}).get("properties") or {}
+        if str(props.get("TMS") or "") in EXCLUDED_PARCELS:
+            continue
         score = opportunity_score(props)
         if score >= min_score:
             value = (_js_parse_float(props.get("LAND_APPR")) or _js_parse_float(props.get("APPRVAL"))
@@ -603,6 +614,8 @@ def lookup_where_clause(query: str) -> Optional[str]:
 
 def why_not_listed(raw_attrs: dict, props: dict) -> Optional[str]:
     """Plain-language reason a parcel isn't on the underutilized list, or None if it qualifies."""
+    if str(props.get("TMS") or "") in EXCLUDED_PARCELS:
+        return EXCLUDED_PARCELS[str(props["TMS"])]
     cls = _clean(raw_attrs.get(_C + "CLASS_CODE"))
     code = cls[:3]
     land, imp = props.get("LAND_APPR") or 0, props.get("IMP_APPR") or 0

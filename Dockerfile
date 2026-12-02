@@ -4,7 +4,7 @@ WORKDIR /app
 
 # System deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc libffi-dev && \
+    gcc libffi-dev poppler-utils && \
     rm -rf /var/lib/apt/lists/*
 
 # Python deps

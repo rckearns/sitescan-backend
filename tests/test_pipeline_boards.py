@@ -367,10 +367,53 @@ def test_fetch_pdf_refuses_huge_packets(monkeypatch):
 
     import pytest
     big = Resp({"Content-Length": str(poller.MAX_AGENDA_BYTES + 1)}, [])
-    with pytest.raises(ValueError, match="skipping"):
+    with pytest.raises(poller.AgendaTooLarge, match="not a text agenda"):
         poller.fetch_pdf("https://x/a.pdf", Session(big))
     undeclared = Resp({}, [b"%PDF" + b"x" * (poller.MAX_AGENDA_BYTES // 2)] * 3)
-    with pytest.raises(ValueError, match="exceeds"):
+    with pytest.raises(poller.AgendaTooLarge, match="exceeds"):
         poller.fetch_pdf("https://x/b.pdf", Session(undeclared))
     ok = Resp({"Content-Length": "9"}, [b"%PDF-1.7\n"])
     assert poller.fetch_pdf("https://x/c.pdf", Session(ok)) == b"%PDF-1.7\n"
+
+
+# ─── Meeting packets (BAR-Large posts the whole packet as its agenda) ─────────
+# Excerpt of the April 8, 2026 BAR-Large packet (358 pages, 371 MB): the agenda header,
+# item 1's title slide, item 4 (131 Columbus St, the Lowline Hotel) with its cover sheet,
+# and item 5's title slide.
+
+from sitescan_boards import packet  # noqa: E402
+
+PACKET = (FIX / "bar_l_04082026_packet_excerpt.txt").read_text()
+PACKET_REF = poller.AgendaRef("BAR-L", date(2026, 4, 8),
+                              "https://www.charleston-sc.gov/AgendaCenter/ViewFile/Agenda/_04082026-10803",
+                              "_04082026-10803")
+
+
+def test_packet_is_split_at_title_slides_with_the_submittal_data():
+    items = {i.item_number: i for i in packet.parse_packet_pages(PACKET.split("\f"))}
+    assert sorted(items) == [1, 4, 5]
+    hotel = items[4]
+    assert (hotel.address, hotel.case_number, hotel.tms) == ("131 Columbus Street", "BAR2026-002510", "4600802001")
+    assert hotel.request_text == "Requesting Preliminary Approval of a new hotel."
+    assert hotel.neighborhood == "Cannonborough/Elliottborough" and hotel.council_district == 4
+    for line in ("GUESTROOMS 174 KEYS", "TOTAL MEETING SPACE 20,001 SF", "TOTAL PARKING 125 CARS",
+                 "PROPOSED 8-STORY HOTEL", "BAR-L PRELIMINARY SUBMITTAL 23 MARCH 2026"):
+        assert line in hotel.raw_text
+    assert "A-02" not in hotel.raw_text.splitlines()          # sheet numbers dropped
+    assert "meeting packet" not in items[5].raw_text          # title slide only: nothing invented
+
+
+def test_oversized_agenda_is_read_as_a_packet():
+    def too_big(url):
+        raise poller.AgendaTooLarge(f"{url} is 371 MB; not a text agenda")
+    seen = []
+
+    def read(url):
+        seen.append(url)
+        return packet.parse_packet_pages(PACKET.split("\f"))
+    events = boards.fetch_board_events_sync(date(2026, 4, 1), refs=[PACKET_REF], fetch_pdf=too_big,
+                                            read_packet=read, min_score=50)
+    assert seen == [PACKET_REF.pdf_url]
+    hotel = next(e for e in events if e.project_key == "BOARD:4600802001")
+    assert hotel.stage == "board-concept" and hotel.event_date == date(2026, 4, 8)
+    assert "GUESTROOMS 174 KEYS" in hotel.text and "TOTAL PARKING 125 CARS" in hotel.text

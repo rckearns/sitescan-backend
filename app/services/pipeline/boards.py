@@ -180,6 +180,7 @@ def fetch_board_events_sync(
     min_score: int = 0,
     max_agendas: Optional[int] = None,
     fetch_pdf: Optional[Callable[[str], bytes]] = None,
+    read_packet: Optional[Callable[[str], list]] = None,
     refs: Optional[list] = None,
     skip_urls: Optional[set] = None,
     on_document: Optional[Callable[[str, str, date, int], None]] = None,
@@ -192,6 +193,9 @@ def fetch_board_events_sync(
     Agendas in ``skip_urls`` were read on an earlier run and are skipped once
     their meeting has passed (upcoming agendas can still be amended).
     ``on_document("board", url, meeting_date, n_events)`` is called per agenda read.
+    An agenda link that is the whole meeting packet (BAR-Large posts its packet,
+    hundreds of MB, as the agenda) is read with sitescan_boards.packet instead, which
+    also keeps each applicant's project data (``read_packet`` can be injected).
     """
     from sitescan_boards import poller
     from sitescan_boards.parser import parse_agenda_pdf
@@ -211,13 +215,19 @@ def fetch_board_events_sync(
 
     session = poller._session() if fetch_pdf is None else None
     get_pdf = fetch_pdf or (lambda url: poller.fetch_pdf(url, session))
+    if read_packet is None:
+        from sitescan_boards.packet import read_packet as _read_packet
+        read_packet = lambda url: _read_packet(url, session or poller._session())  # noqa: E731
 
     events: List[PipelineEvent] = []
     for i, ref in enumerate(refs):
         if i and fetch_pdf is None:
             time.sleep(_delay())
         try:
-            items = parse_agenda_pdf(get_pdf(ref.pdf_url))
+            try:
+                items = parse_agenda_pdf(get_pdf(ref.pdf_url))
+            except poller.AgendaTooLarge:
+                items = read_packet(ref.pdf_url)
         except Exception as exc:  # noqa: BLE001 - skip one bad agenda
             logger.warning("Board agenda %s failed: %s", ref.pdf_url, exc)
             continue

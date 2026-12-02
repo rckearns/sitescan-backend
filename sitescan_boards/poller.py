@@ -234,18 +234,22 @@ def discover() -> list[AgendaRef]:
 MAX_AGENDA_BYTES = 20 * 1024 * 1024
 
 
+class AgendaTooLarge(ValueError):
+    """The link is a full meeting packet, not a text agenda; read it with packet.read_packet."""
+
+
 def fetch_pdf(url: str, session: requests.Session | None = None) -> bytes:
     s = session or _session()
     with s.get(url, timeout=config.HTTP_TIMEOUT, stream=True) as resp:
         resp.raise_for_status()
         declared = int(resp.headers.get("Content-Length") or 0)
         if declared > MAX_AGENDA_BYTES:
-            raise ValueError(f"{url} is {declared // 1_000_000} MB; skipping (not a text agenda)")
+            raise AgendaTooLarge(f"{url} is {declared // 1_000_000} MB; not a text agenda")
         chunks, size = [], 0
         for chunk in resp.iter_content(chunk_size=256 * 1024):
             size += len(chunk)
             if size > MAX_AGENDA_BYTES:
-                raise ValueError(f"{url} exceeds {MAX_AGENDA_BYTES // 1_000_000} MB; skipping (not a text agenda)")
+                raise AgendaTooLarge(f"{url} exceeds {MAX_AGENDA_BYTES // 1_000_000} MB; not a text agenda")
             chunks.append(chunk)
     content = b"".join(chunks)
     if not content[:5].startswith(b"%PDF"):

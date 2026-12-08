@@ -428,7 +428,10 @@ def build_proforma(assumptions: dict, land: float, zoning_fit: str = "by_right",
         "profit_margin": f"{round(poc * 100)}%" if poc is not None else None,
         "yield_on_cost": round(yoc * 100, 2) if yoc is not None else None,
         "pencils": poc is not None and poc >= PENCIL_THRESHOLD,
-        "financing": {"interest_rate": rate, "loan_to_cost": ltc, "build_months": build, "entitlement_months": entitle},
+        "financing": {"interest_rate": rate, "loan_to_cost": ltc, "build_months": build, "entitlement_months": entitle,
+                      "avg_draw": f["avg_draw"], "loan_fee_pct": f["loan_fee_pct"],
+                      # The two parts of financing_cost, for the "how it's calculated" view.
+                      "on_construction": int(round((hard + soft) * fin_build)), "on_land": int(round(land * fin_land))},
         "breakeven": breakeven,
     }
 

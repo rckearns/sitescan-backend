@@ -100,7 +100,9 @@ Respond with valid JSON matching exactly this structure:
         "units": 0,
         "unit_label": "keys | units | homes | null",
         "hard_cost_psf": 0,
+        "hard_cost_breakdown": {"sitework": 0, "structure": 0, "mep": 0, "interiors": 0, "parking": 0, "gc": 0, "contingency": 0},
         "soft_cost_pct": 0.0,
+        "soft_cost_breakdown": {"arch_eng": 0.0, "permits": 0.0, "legal": 0.0, "dev_fee": 0.0, "marketing": 0.0, "ffe": 0.0, "contingency": 0.0},
         "build_months": 0,
         "stabilized_noi": 0,
         "noi_basis": "hold only: one line showing how NOI was derived, e.g. 70 keys x $285 ADR x 78% occ x 365 = $5.7M rooms rev; 32% NOI margin",
@@ -126,6 +128,14 @@ Rules:
   zoning is plausible, skip it. All other scenarios have "if_rezoned": false.
 - hard_cost_psf: current construction cost per gross SF for this building type in Charleston,
   including structured parking if the scenario needs it.
+- hard_cost_breakdown: the construction estimate in $ per gross SF by line item, adding up to
+  hard_cost_psf: sitework (sitework, foundations, flood-zone elevation), structure (structure and
+  shell), mep, interiors (finishes and fit-out), parking (structured parking, 0 if surface or none),
+  gc (general conditions and contractor fee), contingency. Fit them to this building type and site.
+- soft_cost_breakdown: soft costs as fractions of hard cost by line item, adding up to
+  soft_cost_pct: arch_eng (architecture and engineering), permits (permits, impact and BAR fees),
+  legal (legal, accounting, insurance), dev_fee (developer fee), marketing (marketing and
+  leasing), ffe (FF&E and pre-opening: hotels and furnished product, else 0), contingency.
 - exit: "hold" for income property valued on NOI and a cap rate (hotels, apartments, office, retail);
   "sell" for homes, townhomes or condos built to sell. Where zoning allows residential, include at
   least one for-sale scenario: on the Peninsula, building to sell is often the highest and best use.
@@ -150,6 +160,54 @@ Rules:
   point of view (they control the site and paid that price); do not describe it as available.
 - Be realistic, not optimistic: it is fine for a scenario not to pencil.
 Respond with the JSON object only."""
+
+
+# Cost line items. Hard items are $ per gross SF; soft items are fractions of hard cost.
+# The shares are a typical split, used to show detail when only a total is given.
+HARD_ITEMS = {
+    "sitework": ("Sitework & foundations", 0.08),
+    "structure": ("Structure & shell", 0.32),
+    "mep": ("Mechanical, electrical & plumbing", 0.22),
+    "interiors": ("Interiors & finishes", 0.20),
+    "parking": ("Structured parking", 0.0),
+    "gc": ("General conditions & contractor fee", 0.10),
+    "contingency": ("Construction contingency", 0.08),
+}
+SOFT_ITEMS = {
+    "arch_eng": ("Architecture & engineering", 0.28),
+    "permits": ("Permits & impact fees", 0.14),
+    "legal": ("Legal, accounting & insurance", 0.12),
+    "dev_fee": ("Developer fee", 0.16),
+    "marketing": ("Marketing & leasing", 0.10),
+    "ffe": ("FF&E & pre-opening", 0.10),
+    "contingency": ("Soft-cost contingency", 0.10),
+}
+
+
+def _line_items(raw: Any, items: dict, as_fraction: bool = False) -> Optional[dict]:
+    """Stated line items by key (unknown keys and negatives dropped); None if none are usable."""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for k in items:
+        v = _num(raw.get(k))
+        if v is not None and v >= 0:
+            out[k] = v / 100 if as_fraction and v > 1 else v     # 6 (percent) -> 0.06
+    return out if sum(out.values()) > 0 else None
+
+
+def cost_detail(gsf: float, psf: float, soft_pct: float, hard_items: Optional[dict], soft_items: Optional[dict]) -> dict:
+    """Hard and soft cost by line item. Stated items are shown as given; otherwise the total
+    is split by typical shares (`basis` says which)."""
+    hard_total = gsf * psf
+    hard = [{"key": k, "label": label, "psf": round(v, 2), "amount": int(round(v * gsf))}
+            for k, (label, share) in HARD_ITEMS.items()
+            for v in [hard_items.get(k, 0.0) if hard_items else psf * share] if v > 0]
+    soft = [{"key": k, "label": label, "pct": round(v, 4), "amount": int(round(v * hard_total))}
+            for k, (label, share) in SOFT_ITEMS.items()
+            for v in [soft_items.get(k, 0.0) if soft_items else soft_pct * share] if v > 0]
+    return {"hard": hard, "soft": soft,
+            "hard_basis": "stated" if hard_items else "typical", "soft_basis": "stated" if soft_items else "typical"}
 
 
 def land_basis(parcel: dict) -> int:
@@ -275,6 +333,13 @@ def build_proforma(assumptions: dict, land: float, zoning_fit: str = "by_right",
     a = assumptions or {}
     gsf, psf = _num(a.get("gross_sf")), _num(a.get("hard_cost_psf"))
     soft_pct = _num(a.get("soft_cost_pct"))
+    # Itemized costs, when given, are the totals.
+    hard_items = _line_items(a.get("hard_cost_breakdown"), HARD_ITEMS)
+    soft_items = _line_items(a.get("soft_cost_breakdown"), SOFT_ITEMS, as_fraction=True)
+    if hard_items:
+        psf = sum(hard_items.values())
+    if soft_items:
+        soft_pct = sum(soft_items.values())
     exit_ = "sell" if str(a.get("exit") or "").strip().lower() == "sell" or (
         (_num(a.get("sale_price_psf")) or 0) > 0 and not (_num(a.get("stabilized_noi")) or 0)) else "hold"
     if not gsf or not psf or gsf <= 0 or psf <= 0:
@@ -345,6 +410,10 @@ def build_proforma(assumptions: dict, land: float, zoning_fit: str = "by_right",
         "land_cost": int(round(land)),
         "estimated_hard_cost": int(round(hard)),
         "soft_costs": int(round(soft)),
+        "hard_cost_psf": round(psf, 2),
+        "soft_cost_pct": round(soft_pct, 4),
+        "gross_sf": int(round(gsf)),
+        "cost_detail": cost_detail(gsf, psf, soft_pct, hard_items, soft_items),
         "financing_cost": int(round(financing)),
         "total_development_cost": int(round(total)),
         "stabilized_noi": int(round(noi)) if noi is not None else None,

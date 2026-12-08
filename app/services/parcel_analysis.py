@@ -179,11 +179,13 @@ def _fmt_date(iso: str) -> str:
         return iso
 
 
-def build_prompt(parcel: dict, zoning: Optional[dict] = None, context: Optional[ParcelContext] = None) -> str:
+def build_prompt(parcel: dict, zoning: Optional[dict] = None, context: Optional[ParcelContext] = None,
+                 land_override: Optional[float] = None) -> str:
+    """`land_override` is the price a prospective buyer would pay (prospect pro formas)."""
     addr = " ".join(filter(None, [str(parcel.get("HOUSE") or ""), str(parcel.get("STREET") or "")])).strip()
     if not addr:
         addr = "No street address (parcel only)"
-    land = float(land_basis(parcel))
+    land = float(land_override) if land_override else float(land_basis(parcel))
     imp = _js_parse_float(parcel.get("IMP_APPR"))
     total = _js_parse_float(parcel.get("APPRVAL")) or (land + imp)
     yr = parcel.get("YRBUILT", "unknown")
@@ -207,7 +209,9 @@ def build_prompt(parcel: dict, zoning: Optional[dict] = None, context: Optional[
     project = f"\n\n{context.project}" if context and context.project else ""
     if context and context.owner:
         project = f"\n\n{context.owner}{project}"
-    land_note = (f"The pro forma will use ${land:,.0f}, the price the current owner paid, as the land cost."
+    land_note = (f"A prospective buyer is pricing this site: the pro forma will use ${land:,.0f}, the price "
+                 "they would pay, as the land cost. Write for that buyer." if land_override
+                 else f"The pro forma will use ${land:,.0f}, the price the current owner paid, as the land cost."
                  if sale else f"The pro forma will use ${land:,.0f} as the land cost.")
 
     return f"""Analyze this Charleston County, SC commercial parcel:
@@ -258,14 +262,16 @@ def _build_months(gsf: float, given: Optional[float]) -> int:
     return 12 if gsf < 15_000 else 18 if gsf < 60_000 else 24
 
 
-def build_proforma(assumptions: dict, land: float, zoning_fit: str = "by_right") -> Optional[dict]:
+def build_proforma(assumptions: dict, land: float, zoning_fit: str = "by_right",
+                   financing: Optional[dict] = None) -> Optional[dict]:
     """Deterministic pro forma from the model's assumptions; None if they are unusable.
 
     Hold: value = NOI / cap rate. Sell: net sales = saleable SF x price x (1 - selling costs).
     Total cost = land + hard + soft + financing: interest on a construction loan
     (loan-to-cost x cost, average draw over the build), land carry while approvals are
     pending, and loan fees. Break-evens solve for each input that brings profit on cost
-    to PENCIL_THRESHOLD with everything else held."""
+    to PENCIL_THRESHOLD with everything else held. `financing` overrides FINANCING keys
+    (interest_rate, loan_to_cost, loan_fee_pct, avg_draw) for a user's own loan terms."""
     a = assumptions or {}
     gsf, psf = _num(a.get("gross_sf")), _num(a.get("hard_cost_psf"))
     soft_pct = _num(a.get("soft_cost_pct"))
@@ -293,7 +299,7 @@ def build_proforma(assumptions: dict, land: float, zoning_fit: str = "by_right")
         if not sale_psf or sale_psf <= 0 or saleable <= 0:
             return None
 
-    f = FINANCING
+    f = {**FINANCING, **{k: v for k, v in (financing or {}).items() if k in FINANCING and v is not None}}
     build = _build_months(gsf, _num(a.get("build_months")))
     entitle = ENTITLEMENT_MONTHS.get(zoning_fit, ENTITLEMENT_MONTHS["needs_approval"])
     rate, ltc = f["interest_rate"], f["loan_to_cost"]
@@ -359,7 +365,7 @@ def build_proforma(assumptions: dict, land: float, zoning_fit: str = "by_right")
 
 
 def finalize_analysis(analysis: dict, basis: int, zoning: Optional[dict] = None,
-                      version: Optional[int] = None) -> dict:
+                      version: Optional[int] = None, financing: Optional[dict] = None) -> dict:
     """Compute every scenario's pro forma, pick the recommendation and stamp the version.
 
     The recommended scenario is the highest profit on cost among scenarios the
@@ -377,7 +383,7 @@ def finalize_analysis(analysis: dict, basis: int, zoning: Optional[dict] = None,
         if s["if_rezoned"]:
             s["zoning_fit"] = "not_allowed"     # never recommended; carried 24 months of approvals
         assumptions = s.get("assumptions")
-        pf = build_proforma(assumptions if isinstance(assumptions, dict) else {}, float(basis), s["zoning_fit"])
+        pf = build_proforma(assumptions if isinstance(assumptions, dict) else {}, float(basis), s["zoning_fit"], financing)
         if pf is None:
             continue
         s["proforma"] = pf
@@ -445,6 +451,7 @@ async def generate_analysis(
     client: Optional[Any] = None,
     zoning_lookup: Optional[Callable[[dict, str], Awaitable[Optional[dict]]]] = None,
     context: Optional[ParcelContext] = None,
+    land_override: Optional[float] = None,
 ) -> dict:
     """Look up zoning, call Claude for one parcel and return a finalized current-version analysis.
 
@@ -456,7 +463,7 @@ async def generate_analysis(
     model = model_name()
     if client is None:
         client = anthropic.AsyncAnthropic(api_key=api_key or get_settings().anthropic_api_key)
-    prompt = build_prompt(parcel, zoning, context)
+    prompt = build_prompt(parcel, zoning, context, land_override)
     # One retry: overloads and the odd malformed or cut-off answer usually clear on a second try.
     for attempt in range(1, ATTEMPTS + 1):
         try:
@@ -483,12 +490,12 @@ async def generate_analysis(
             raise AnalysisInvalidJSON("AI returned invalid response") from e
     analysis["model"] = model
     analysis["rezoning_checked"] = REZONING_PROMPT_REV
-    analysis["land_basis_source"] = land_basis_source(parcel)
+    analysis["land_basis_source"] = "asking" if land_override else land_basis_source(parcel)
     analysis["last_sale"] = last_sale(parcel)
     analysis["project_on_file"] = ({"key": context.project_key, "title": context.project_title}
                                    if context and context.project else None)
     analysis["inputs_key"] = context.inputs_key if context else ParcelContext(sale=last_sale(parcel)).inputs_key
-    return finalize_analysis(analysis, land_basis(parcel), zoning)
+    return finalize_analysis(analysis, int(round(land_override)) if land_override else land_basis(parcel), zoning)
 
 
 async def get_analysis_row(db: AsyncSession, tms: str) -> Optional[ParcelAnalysis]:

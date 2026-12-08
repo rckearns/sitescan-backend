@@ -364,7 +364,7 @@ def test_endpoints_regenerate_stale_and_hide_stale_from_cache(monkeypatch):
             s.add(ParcelAnalysis(tms="FRESH", parcel_data={}, analysis={"summary": "v2", "version": pa.ANALYSIS_VERSION}))
             await s.commit()
         async with sf() as s:
-            cached = await analyze.cached_parcel_analyses(tms="STALE,FRESH,NONE", user=None, db=s)
+            cached = await analyze.cached_parcel_analyses(SimpleNamespace(headers={}), tms="STALE,FRESH,NONE", user=None, db=s)
         async with sf() as s:
             fresh = await analyze.analyze_parcel("FRESH", analyze.ParcelPayload(parcel={"TMS": "FRESH"}), user=None, db=s)
         async with sf() as s:
@@ -372,7 +372,7 @@ def test_endpoints_regenerate_stale_and_hide_stale_from_cache(monkeypatch):
             await s.commit()
         async with sf() as s:
             n = (await s.execute(select(func.count()).select_from(ParcelAnalysis))).scalar()
-            cached_after = await analyze.cached_parcel_analyses(tms="STALE,FRESH", user=None, db=s)
+            cached_after = await analyze.cached_parcel_analyses(SimpleNamespace(headers={}), tms="STALE,FRESH", user=None, db=s)
         return cached, fresh, regen, n, cached_after
 
     cached, fresh, regen, n, cached_after = run(go())
@@ -452,3 +452,26 @@ def test_if_rezoned_scenario_is_shown_but_never_recommended():
     assert by["Boutique Hotel (if rezoned)"]["proforma"]["financing"]["entitlement_months"] == 24
     assert out["recommended_scenario"] == "Townhomes" and by["Townhomes"]["if_rezoned"] is False
     assert "if rezoned" in pa.SYSTEM_PROMPT.lower()
+
+
+def test_all_cached_analyses_in_one_response_with_etag():
+    analyze = _load_analyze_router()
+
+    async def go():
+        sf = await _make_factory()
+        async with sf() as s:
+            for i in range(3):
+                s.add(ParcelAnalysis(tms=f"T{i}", parcel_data={}, analysis=pa.finalize_analysis(json.loads(_ai_json()), 1_000_000)))
+            s.add(ParcelAnalysis(tms="OLD", parcel_data={}, analysis={"summary": "v1"}))
+            await s.commit()
+            first = await analyze.cached_parcel_analyses(SimpleNamespace(headers={}), tms=None, user=None, db=s)
+            etag = first.headers["etag"]
+            again = await analyze.cached_parcel_analyses(SimpleNamespace(headers={"if-none-match": etag}), tms=None, user=None, db=s)
+            s.add(ParcelAnalysis(tms="T9", parcel_data={}, analysis=pa.finalize_analysis(json.loads(_ai_json()), 1_000_000)))
+            await s.commit()
+            changed = await analyze.cached_parcel_analyses(SimpleNamespace(headers={"if-none-match": etag}), tms=None, user=None, db=s)
+        return first, again, changed
+    first, again, changed = run(go())
+    assert first.status_code == 200 and set(json.loads(first.body)["analyses"]) == {"T0", "T1", "T2"}
+    assert again.status_code == 304
+    assert changed.status_code == 200 and "T9" in json.loads(changed.body)["analyses"]

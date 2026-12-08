@@ -20,7 +20,7 @@ from apscheduler.triggers.date import DateTrigger
 
 from app.config import Settings, get_settings
 from app.models.database import init_db, get_session_factory
-from app.routers import auth_router, projects_router, scan_router, contractors_router, profile_router, directory_router, analyze_router, boards_router, pipeline_router, awards_router, admin_router
+from app.routers import auth_router, projects_router, scan_router, contractors_router, profile_router, directory_router, analyze_router, boards_router, pipeline_router, awards_router, admin_router, prospect_router
 from app.services.orchestrator import scheduled_scan_job
 from app.services.notifications import process_alerts
 from app.services.parcel_analysis import run_parcel_estimates_job
@@ -342,6 +342,7 @@ app.include_router(boards_router, prefix="/api/v1")
 app.include_router(pipeline_router, prefix="/api/v1")
 app.include_router(awards_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api/v1")
+app.include_router(prospect_router, prefix="/api/v1")
 
 
 # ─── HEALTH CHECK ────────────────────────────────────────────────────────────

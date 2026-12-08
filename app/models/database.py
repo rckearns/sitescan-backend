@@ -533,6 +533,20 @@ class ParcelEdit(Base):
     updated_by = Column(String(255), default="")
 
 
+class ProspectProforma(Base):
+    """A user's own pro forma for a property they're considering: the price they'd pay and
+    the scenarios (AI-suggested or typed in) with their assumptions. Private to the user."""
+    __tablename__ = "prospect_proformas"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(255), default="")            # address or the user's label
+    tms = Column(String(20), default="")              # county parcel, if looked up
+    data = Column(JSON, nullable=False)               # {price, financing, parcel, zoning, summary, scenarios}
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class ParcelAnalysis(Base):
     """Cached AI analysis for a parcel (keyed by TMS)."""
     __tablename__ = "parcel_analyses"

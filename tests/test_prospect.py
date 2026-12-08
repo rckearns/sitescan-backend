@@ -119,3 +119,31 @@ def test_saved_proformas_are_private_to_their_owner():
             with pytest.raises(HTTPException):
                 await prospect.save_new(prospect.SavedIn(name="big", data={"x": "y" * 300_000}), ME, db)
     run(go())
+
+
+# ─── cost line items ─────────────────────────────────────────────────────────
+
+def test_totals_are_split_into_typical_line_items_when_none_are_given():
+    pf = pa.build_proforma(HOLD, 1_000_000)
+    d = pf["cost_detail"]
+    assert d["hard_basis"] == d["soft_basis"] == "typical"
+    assert abs(sum(i["amount"] for i in d["hard"]) - pf["estimated_hard_cost"]) <= len(d["hard"])
+    assert abs(sum(i["amount"] for i in d["soft"]) - pf["soft_costs"]) <= len(d["soft"])
+    labels = [i["label"] for i in d["soft"]]
+    assert labels[0] == "Architecture & engineering" and "Structured parking" not in [i["label"] for i in d["hard"]]
+
+
+def test_stated_line_items_set_the_totals():
+    a = dict(HOLD, hard_cost_psf=999, soft_cost_pct=0.99,
+             hard_cost_breakdown={"sitework": 30, "structure": 120, "mep": 80, "interiors": 70, "parking": 40, "gc": 35, "contingency": 25, "junk": 500},
+             soft_cost_breakdown={"arch_eng": 0.07, "permits": 3, "dev_fee": 0.04})     # 3 = 3 percent
+    pf = pa.build_proforma(a, 1_000_000)
+    assert pf["hard_cost_psf"] == 400 and pf["estimated_hard_cost"] == 400 * 40_000
+    assert pf["soft_cost_pct"] == 0.14 and pf["soft_costs"] == round(0.14 * 400 * 40_000)
+    d = pf["cost_detail"]
+    assert d["hard_basis"] == d["soft_basis"] == "stated"
+    assert {i["key"]: i["amount"] for i in d["hard"]}["parking"] == 40 * 40_000
+    assert [i["key"] for i in d["soft"]] == ["arch_eng", "permits", "dev_fee"]
+    # Empty or zero breakdowns fall back to the headline numbers.
+    plain = pa.build_proforma(dict(HOLD, hard_cost_breakdown={"structure": 0}, soft_cost_breakdown={}), 1_000_000)
+    assert plain["hard_cost_psf"] == 300 and plain["cost_detail"]["hard_basis"] == "typical"

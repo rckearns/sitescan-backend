@@ -147,3 +147,13 @@ def test_stated_line_items_set_the_totals():
     # Empty or zero breakdowns fall back to the headline numbers.
     plain = pa.build_proforma(dict(HOLD, hard_cost_breakdown={"structure": 0}, soft_cost_breakdown={}), 1_000_000)
     assert plain["hard_cost_psf"] == 300 and plain["cost_detail"]["hard_basis"] == "typical"
+
+
+def test_financing_parts_add_up_to_the_financing_cost():
+    pf = pa.build_proforma(HOLD, 2_000_000, "needs_approval")
+    f = pf["financing"]
+    assert abs(f["on_construction"] + f["on_land"] - pf["financing_cost"]) <= 1
+    assert f["avg_draw"] == pa.FINANCING["avg_draw"] and f["loan_fee_pct"] == pa.FINANCING["loan_fee_pct"]
+    # Land carries interest through approvals too, so it costs more to finance per dollar.
+    assert f["on_land"] / 2_000_000 > f["on_construction"] / (pf["estimated_hard_cost"] + pf["soft_costs"])
+    assert abs(pf["profit_on_cost"] - (pf["projected_value"] - pf["total_development_cost"]) / pf["total_development_cost"]) < 1e-3

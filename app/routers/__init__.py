@@ -10,3 +10,4 @@ from app.routers.pipeline import router as pipeline_router
 from app.routers.awards import router as awards_router
 from app.routers.admin import router as admin_router
 from app.routers.prospect import router as prospect_router
+from app.routers.calendar import router as calendar_router

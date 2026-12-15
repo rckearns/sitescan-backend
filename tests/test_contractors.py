@@ -213,3 +213,20 @@ def test_names_with_several_trade_words_get_each_trade():
     assert cm.contractor_trades("PARDEE HEATING & A/C PLUMBING", []) == ["hvac", "plumbing"]
     assert cm.contractor_trades("Hyman Plumbing Co.", [{"classification": "BD"}]) == ["plumbing"]
     assert cm.sub_trades("Satterfield Electrical & HVAC, LLC", []) == ["electrical", "mechanical"]
+
+
+def test_doors_hardware_millwork_and_casework_are_their_own_trades():
+    t = lambda name: cm.contractor_trades(name, [])
+    assert t("Charleston Doors & Frames LLC") == ["doors-hardware"]            # not a framer
+    assert t("Overhead Door Company") == ["doors-hardware"]                    # not a window company
+    assert t("Precision Hollow Metal") == ["doors-hardware"]
+    assert t("Smith Windows & Doors") == ["doors-hardware", "windows-doors"]
+    assert t("Palmetto Glass & Glazing") == ["windows-doors"]
+    assert t("Hill Framing LLC") == ["framing"]
+    assert t("ABC Framing & Doors") == ["doors-hardware", "framing"]
+    assert t("Coastal Millwork Inc") == ["millwork"] and t("Southern Architectural Woodwork") == ["millwork"]
+    assert t("Carolina Cabinet Co") == ["casework"]
+    assert t("Atlantic Millwork & Casework") == ["casework", "millwork"]
+    for tid in ("doors-hardware", "millwork", "casework"):
+        assert tid in cm.TRADE_LABELS and tid in cm.SUB_TRADES
+    assert cm.sub_trades("Coastal Millwork Inc", []) == ["millwork"]

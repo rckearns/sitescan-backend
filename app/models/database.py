@@ -573,6 +573,30 @@ class RenovationEdit(Base):
     updated_by = Column(String(255), default="")
 
 
+class RenovationLead(Base):
+    """A commercial renovation job an admin added by hand, e.g. an upcoming vacancy from a
+    broker's quarterly report. Listed with the scraped ones; everyone sees it."""
+    __tablename__ = "renovation_leads"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    title = Column(String(500), nullable=False)       # property or project name
+    address = Column(String(500), default="")
+    city = Column(String(120), default="")
+    square_feet = Column(Float, nullable=True)
+    value = Column(Float, nullable=True)              # estimated renovation value
+    status = Column(String(80), default="")           # e.g. "Upcoming vacancy", "Tenant signed"
+    expected_date = Column(DateTime, nullable=True)   # vacancy or expected start
+    owner = Column(String(255), default="")           # landlord / owner
+    tenant = Column(String(255), default="")          # tenant leaving or arriving
+    broker = Column(String(255), default="")
+    source = Column(String(255), default="")          # e.g. "CBRE Q4 2026 office report"
+    source_url = Column(String(1000), default="")
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_by = Column(String(255), default="")
+
+
 class ParcelAnalysis(Base):
     """Cached AI analysis for a parcel (keyed by TMS)."""
     __tablename__ = "parcel_analyses"

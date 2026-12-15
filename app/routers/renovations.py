@@ -14,9 +14,12 @@ PUT    /renovations/rules           change the rules (admin)
 DELETE /renovations/rules           back to the defaults (admin)
 PUT    /renovations/items/{key}     edit an entry (admin)
 DELETE /renovations/items/{key}     undo the edits to an entry (admin)
+POST   /renovations/manual          add a job by hand, e.g. from a broker report (admin)
+PUT    /renovations/manual/{id}     change it (admin)
+DELETE /renovations/manual/{id}     delete it (admin)
 """
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -26,7 +29,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.auth import get_current_user, is_admin, require_admin
-from app.models.database import AppSetting, PipelineProject, Project, RenovationEdit, User, get_db
+from app.models.database import (
+    AppSetting, PipelineProject, Project, RenovationEdit, RenovationLead, User, get_db,
+)
 
 router = APIRouter(prefix="/renovations", tags=["renovations"])
 
@@ -64,6 +69,38 @@ class ItemEditIn(BaseModel):
     status: Optional[str] = Field(None, max_length=80)
     notes: Optional[str] = Field(None, max_length=10_000)
     hidden: Optional[bool] = None
+
+
+class LeadIn(BaseModel):
+    """A hand-added job. Only the name is required."""
+    title: str = Field(..., min_length=1, max_length=500, description="Property or project name")
+    address: str = Field("", max_length=500)
+    city: str = Field("", max_length=120)
+    square_feet: Optional[float] = Field(None, ge=0, le=1e8)
+    value: Optional[float] = Field(None, ge=0, le=1e11)
+    status: str = Field("", max_length=80)
+    expected_date: Optional[date] = Field(None, description="Vacancy date or expected start")
+    owner: str = Field("", max_length=255)
+    tenant: str = Field("", max_length=255)
+    broker: str = Field("", max_length=255)
+    source: str = Field("", max_length=255, description='Where it came from, e.g. "CBRE Q4 2026 office report"')
+    source_url: str = Field("", max_length=1000)
+    notes: str = Field("", max_length=10_000)
+
+
+def lead_item(r: RenovationLead) -> dict:
+    """A hand-added job in the list's shape."""
+    when = r.expected_date.date().isoformat() if r.expected_date else None
+    return {
+        "key": f"manual:{r.id}", "kind": "manual", "lead_id": r.id, "title": r.title, "description": "",
+        "address": r.address or "", "city": r.city or "", "value": r.value, "status": r.status or "",
+        "date": when or (r.created_at.date().isoformat() if r.created_at else None), "last_date": when,
+        "expected_date": when, "permit_type": "", "work_class": "", "permit_number": "", "permit_count": 0,
+        "contractors": [], "owner": r.owner or "", "tenant": r.tenant or "", "broker": r.broker or "",
+        "source": r.source or "", "stage": "", "square_feet": r.square_feet, "latitude": None, "longitude": None,
+        "source_url": r.source_url or "", "notes": r.notes or "", "hidden": False, "edited": False,
+        "updated_by": r.updated_by or "", "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+    }
 
 
 def _words(words: list[str]) -> list[str]:
@@ -196,11 +233,16 @@ async def list_renovations(
         items += pipeline_items(projects, rules)
     edits = {e.key: e for e in (await db.execute(select(RenovationEdit))).scalars().all()}
     items, hidden = apply_item_edits(items, edits, include_hidden and is_admin(user))
+    # Jobs added by hand are always listed; the rules only pick from scraped data.
+    leads = (await db.execute(select(RenovationLead))).scalars().all()
+    items = [lead_item(r) for r in leads] + items
+    items.sort(key=lambda i: (i["last_date"] or i["date"] or "", i["value"] or 0), reverse=True)
     return {
         "items": items, "hidden_count": hidden, "rules": rules, "defaults": DEFAULT_RULES,
         "options": {"permit_types": PERMIT_TYPES, "work_classes": WORK_CLASSES},
         "counts": {"permit": sum(1 for i in items if i["kind"] == "permit"),
-                   "pipeline": sum(1 for i in items if i["kind"] == "pipeline")},
+                   "pipeline": sum(1 for i in items if i["kind"] == "pipeline"),
+                   "manual": sum(1 for i in items if i["kind"] == "manual")},
     }
 
 
@@ -255,4 +297,47 @@ async def reset_item(key: str, _admin: User = Depends(require_admin), db: AsyncS
     if row is None:
         raise HTTPException(status_code=404, detail="No edits to this entry")
     await db.delete(row)
+    await db.commit()
+
+
+# ─── Jobs added by hand ──────────────────────────────────────────────────────
+
+def _fill(row: RenovationLead, body: LeadIn, by: str) -> None:
+    data = body.model_dump()
+    when = data.pop("expected_date")
+    for k, v in data.items():
+        setattr(row, k, v.strip() if isinstance(v, str) else v)
+    row.expected_date = datetime(when.year, when.month, when.day) if when else None
+    row.updated_at, row.updated_by = datetime.utcnow(), by[:255]
+
+
+@router.post("/manual", status_code=201)
+async def add_lead(body: LeadIn, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    """Add a renovation job that isn't in the permit or pipeline data."""
+    row = RenovationLead(title=body.title)
+    _fill(row, body, admin.email)
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return lead_item(row)
+
+
+async def _lead(db: AsyncSession, lead_id: int) -> RenovationLead:
+    row = await db.get(RenovationLead, lead_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return row
+
+
+@router.put("/manual/{lead_id}")
+async def edit_lead(lead_id: int, body: LeadIn, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    row = await _lead(db, lead_id)
+    _fill(row, body, admin.email)
+    await db.commit()
+    return lead_item(row)
+
+
+@router.delete("/manual/{lead_id}", status_code=204)
+async def delete_lead(lead_id: int, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    await db.delete(await _lead(db, lead_id))
     await db.commit()

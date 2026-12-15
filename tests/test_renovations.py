@@ -75,7 +75,7 @@ def test_default_rules_pick_commercial_alterations_and_renovation_projects():
     assert job["contractors"] == ["Hill Construction"] and job["work_class"] == "Alteration"
     # A pipeline project counts when any of its documents uses a renovation word.
     assert by_title["New Student Housing"]["work_class"] == "replacement"
-    assert out["counts"] == {"permit": 2, "pipeline": 2} and out["rules"] == ren.DEFAULT_RULES
+    assert out["counts"] == {"permit": 2, "pipeline": 2, "manual": 0} and out["rules"] == ren.DEFAULT_RULES
 
 
 def test_admin_rules_change_the_list_for_everyone():
@@ -127,3 +127,32 @@ def test_admin_edits_and_hides_entries():
     restored = next(i for i in after["items"] if i["key"] == key)
     assert restored["title"] == "Hotel Bennett lobby refresh" and restored["value"] == 1_200_000 and restored["notes"] == "Bids due in March."
     assert len(after["items"]) == 4
+
+
+def test_admin_adds_edits_and_deletes_jobs_by_hand():
+    from datetime import date as D
+
+    async def go():
+        sf = await _seeded()
+        async with sf() as db:
+            await ren.save_rules(ren.RulesIn(min_value=5e9, include_pipeline=False), ADMIN, db)     # rules that match nothing
+            lead = await ren.add_lead(ren.LeadIn(title="  25 Calhoun St, 4th floor ", city="Charleston", square_feet=22_000,
+                                                 status="Upcoming vacancy", expected_date=D(2027, 6, 30), tenant="Acme Law (leaving)",
+                                                 owner="Greystar", broker="CBRE", source="CBRE Q4 2026 office report"), ADMIN, db)
+            listed = await ren.list_renovations(False, USER, db)
+            await ren.edit_lead(lead["lead_id"], ren.LeadIn(title="25 Calhoun St, 4th floor", value=1_800_000, status="Tenant signed"), ADMIN, db)
+            edited = await ren.list_renovations(False, USER, db)
+            await ren.delete_lead(lead["lead_id"], ADMIN, db)
+            gone = await ren.list_renovations(False, USER, db)
+            with pytest.raises(HTTPException):
+                await ren.edit_lead(lead["lead_id"], ren.LeadIn(title="x"), ADMIN, db)
+        return lead, listed, edited, gone
+    lead, listed, edited, gone = run(go())
+    assert lead["key"].startswith("manual:") and lead["title"] == "25 Calhoun St, 4th floor"
+    [item] = listed["items"]                           # listed even though the rules match nothing
+    assert (item["kind"], item["expected_date"], item["broker"], item["square_feet"]) == ("manual", "2027-06-30", "CBRE", 22_000)
+    assert listed["counts"] == {"permit": 0, "pipeline": 0, "manual": 1}
+    assert (edited["items"][0]["value"], edited["items"][0]["status"], edited["items"][0]["tenant"]) == (1_800_000, "Tenant signed", "")
+    assert gone["items"] == []
+    with pytest.raises(ValidationError):
+        ren.LeadIn(title="")

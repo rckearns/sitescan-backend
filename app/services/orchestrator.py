@@ -21,6 +21,12 @@ logger = logging.getLogger("sitescan.orchestrator")
 async def upsert_projects(session: AsyncSession, projects: list[dict]) -> tuple[int, int]:
     """Insert new projects or update existing ones. Returns (total, new_count)."""
     new_count = 0
+    # A source can list the same record twice in one scan (Charlotte's layers overlap); two
+    # inserts of one (source, id) break the unique constraint and lose the whole scan.
+    unique: dict[tuple, dict] = {}
+    for proj in projects:
+        unique[(proj.get("source_id", ""), proj.get("external_id", ""))] = proj
+    projects = list(unique.values())
 
     with session.no_autoflush:
         for proj in projects:

@@ -156,11 +156,22 @@ async def lifespan(app: FastAPI):
         name="Scheduled opportunity scan",
         replace_existing=True,
     )
+    # Board agendas: daily at 12:30 UTC plus ~15 min after startup. (It ran on a 24-hour
+    # interval from startup, so a day with a deploy skipped it.)
     scheduler.add_job(
         boards_scrape_job,
-        trigger=IntervalTrigger(hours=24),
+        trigger=CronTrigger(hour=12, minute=30, timezone="UTC"),
         id="boards_scrape",
-        name="Charleston board agendas scrape",
+        name="Charleston board agendas scrape (daily)",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        boards_scrape_job,
+        trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(minutes=15)),
+        id="boards_scrape_startup",
+        name="Charleston board agendas scrape (startup)",
         replace_existing=True,
     )
     # Parcel estimates: daily at 08:30 UTC (~3:30/4:30am Charleston) plus once

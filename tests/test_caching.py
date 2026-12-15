@@ -266,3 +266,24 @@ def test_county_timeout_without_proxy_key_raises(monkeypatch):
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     with pytest.raises(httpx.TimeoutException):
         run(parcels.fetch_county_parcel_features(client))
+
+
+def test_a_record_listed_twice_in_one_scan_is_saved_once():
+    import asyncio
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import StaticPool
+    from app.models.database import Base, Project
+    from app.services.orchestrator import upsert_projects
+
+    async def go():
+        engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)() as s:
+            rec = {"source_id": "charlotte-permits", "external_id": "B-1", "title": "First copy"}
+            total, new = await upsert_projects(s, [rec, dict(rec, title="Second copy"), dict(rec, external_id="B-2")])
+            await s.commit()
+            rows = (await s.execute(select(Project).order_by(Project.external_id))).scalars().all()
+            return total, new, [(r.external_id, r.title) for r in rows]
+    assert asyncio.run(go()) == (2, 2, [("B-1", "Second copy"), ("B-2", "First copy")])

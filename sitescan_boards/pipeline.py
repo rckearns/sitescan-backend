@@ -10,6 +10,7 @@ more than enough.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 
@@ -146,9 +147,18 @@ async def _upsert_project(conn, item: AgendaItem, stage: str | None,
     return project_id
 
 
+async def _tags_are_json(conn) -> bool:
+    """board_agenda_items.tags is JSON where the table came from the models, text[] where it
+    came from the older migration; the two take the tags differently."""
+    kind = (await conn.execute(text(
+        "SELECT data_type FROM information_schema.columns "
+        "WHERE table_name = 'board_agenda_items' AND column_name = 'tags'"))).scalar()
+    return str(kind or "").lower() != "array"
+
+
 async def _insert_item(conn, agenda_id: int, project_id: int | None,
                        item: AgendaItem, stage: str | None, score: int,
-                       tags: list[str]) -> None:
+                       tags: list[str], tags_json: bool = True) -> None:
     await conn.execute(
         text("""
         INSERT INTO board_agenda_items
@@ -157,9 +167,9 @@ async def _insert_item(conn, agenda_id: int, project_id: int | None,
              request_text, owner, applicant, stage, score, tags, raw_text)
         VALUES (:agenda_id,:project_id,:item_number,:section,:address,
                 :case_number,:tms,:neighborhood,:council_district,:acreage,
-                :request_text,:owner,:applicant,:stage,:score,:tags,:raw_text)
+                :request_text,:owner,:applicant,:stage,:score,TAGS_VALUE,:raw_text)
         ON CONFLICT (agenda_id, item_number) DO NOTHING
-        """),
+        """.replace("TAGS_VALUE", "CAST(:tags AS JSON)" if tags_json else ":tags")),
         {
             "agenda_id": agenda_id,
             "project_id": project_id,
@@ -176,7 +186,7 @@ async def _insert_item(conn, agenda_id: int, project_id: int | None,
             "applicant": item.applicant,
             "stage": stage,
             "score": score,
-            "tags": tags,
+            "tags": json.dumps(list(tags)) if tags_json else list(tags),
             "raw_text": item.raw_text,
         },
     )
@@ -193,8 +203,9 @@ async def run_boards_scrape() -> dict:
     session_factory = get_session_factory()
     async with session_factory() as session:
         async with session.begin():
-            async with session.connection() as conn:
-                known = await _known_external_ids(conn)
+            conn = await session.connection()
+            known = await _known_external_ids(conn)
+            tags_json = await _tags_are_json(conn)
         new_refs = [r for r in refs if r.external_id not in known]
         summary["new_agendas"] = len(new_refs)
 
@@ -220,22 +231,22 @@ async def run_boards_scrape() -> dict:
                 items, parse_ok = [], False
 
             async with session.begin():
-                async with session.connection() as conn:
-                    agenda_id = await _insert_agenda(
-                        conn, ref, len(items), parse_ok
+                conn = await session.connection()
+                agenda_id = await _insert_agenda(
+                    conn, ref, len(items), parse_ok
+                )
+                for item in items:
+                    c = classify(item, ref.board_code)
+                    project_id = await _upsert_project(
+                        conn, item, c.stage, c.score, agenda_id
                     )
-                    for item in items:
-                        c = classify(item, ref.board_code)
-                        project_id = await _upsert_project(
-                            conn, item, c.stage, c.score, agenda_id
-                        )
-                        await _insert_item(
-                            conn, agenda_id, project_id, item,
-                            c.stage, c.score, c.tags,
-                        )
-                        summary["items"] += 1
-                        if c.score >= ALERT_SCORE_THRESHOLD:
-                            summary["alerts"] += 1
+                    await _insert_item(
+                        conn, agenda_id, project_id, item,
+                        c.stage, c.score, c.tags, tags_json,
+                    )
+                    summary["items"] += 1
+                    if c.score >= ALERT_SCORE_THRESHOLD:
+                        summary["alerts"] += 1
 
             await asyncio.sleep(config.REQUEST_DELAY_SECONDS)
 

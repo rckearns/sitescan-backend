@@ -279,7 +279,24 @@ async def enrich_directory_with_permits() -> dict[str, int]:
 # ──────────────────────────────────────────────────────────────────────────────
 
 # Patterns matched against the contractor's COMPANY NAME to determine trade.
+# Words that make a "door"/"frame" name an openings firm (Division 08 doors, frames and
+# hardware) rather than a framer or a window company; see _settle_named().
+_FRAMER_RE = re.compile(r"framing|framers?\b|truss|timber\s*frame", re.IGNORECASE)
+_GLAZING_RE = re.compile(r"window|glass|glazing", re.IGNORECASE)
+
 _NAME_TRADE_PATTERNS: list[tuple[str, re.Pattern]] = [
+    ("doors-hardware", re.compile(
+        r"door(?:s|\b)|hollow\s*metal|\bhardware\b|locksmith|\bframes?\s*(?:&|and)\s*hardware",
+        re.IGNORECASE,
+    )),
+    ("millwork", re.compile(
+        r"mill\s*work|wood\s*work(?:s|ing)?|(?:finish|trim)\s*carpent|mou?lding",
+        re.IGNORECASE,
+    )),
+    ("casework", re.compile(
+        r"case\s*work|cabinet|counter\s*top|laboratory\s*furniture",
+        re.IGNORECASE,
+    )),
     ("framing", re.compile(
         r"fram(?:ing|e(?:rs?)?)|truss|timber\s*frame",
         re.IGNORECASE,
@@ -380,7 +397,10 @@ TRADE_LABELS: dict[str, str] = {
     "hvac": "HVAC / Mechanical",
     "drywall-finishes": "Drywall & Finishes",
     "siding-exterior": "Siding & Exterior",
-    "windows-doors": "Windows & Doors",
+    "windows-doors": "Windows, Glass & Glazing",
+    "doors-hardware": "Doors, Frames & Hardware",
+    "millwork": "Millwork",
+    "casework": "Casework & Cabinets",
     "grading-sitework": "Grading & Sitework",
     "demolition": "Demolition & Abatement",
     "fire-protection": "Fire Protection",
@@ -388,6 +408,17 @@ TRADE_LABELS: dict[str, str] = {
     "vendor": "Vendors & Suppliers",
     "general": "General / Unclassified",
 }
+
+
+def _settle_named(name: str, named: list[str]) -> list[str]:
+    """Resolve the overlaps around doors: "Doors & Frames" is an openings firm, not a framer;
+    a door company is a window company only if its name also says window, glass or glazing."""
+    if "doors-hardware" in named:
+        if "framing" in named and not _FRAMER_RE.search(name):
+            named = [t for t in named if t != "framing"]
+        if "windows-doors" in named and not _GLAZING_RE.search(name):
+            named = [t for t in named if t != "windows-doors"]
+    return named
 
 
 def infer_trade_from_name(company_name: str) -> str | None:
@@ -655,7 +686,7 @@ def contractor_trades(name: str, licenses: list[dict], use_edits: bool = True) -
         edited = edited_trades(normalize_name(name))
         if edited:
             return sorted(edited)
-    named = [tid for tid, rx in _NAME_TRADE_PATTERNS if tid != "general" and rx.search(name)]
+    named = _settle_named(name, [tid for tid, rx in _NAME_TRADE_PATTERNS if tid != "general" and rx.search(name)])
     if named:                      # "Pardee Heating & A/C Plumbing" -> hvac and plumbing
         return sorted(named)
     t = infer_trade_from_name(name)
@@ -722,7 +753,8 @@ SUB_TRADES = {
     "electrical": "Electrical", "plumbing": "Plumbing & gas", "mechanical": "Mechanical / HVAC",
     "fire-sprinkler": "Fire protection & alarm", "roofing": "Roofing", "masonry": "Masonry",
     "concrete": "Concrete", "framing": "Framing", "drywall-finishes": "Drywall, paint & finishes",
-    "windows-doors": "Glass, windows & doors", "siding-exterior": "Siding & exterior",
+    "windows-doors": "Glass, windows & glazing", "doors-hardware": "Doors, frames & hardware",
+    "millwork": "Millwork", "casework": "Casework & cabinets", "siding-exterior": "Siding & exterior",
     "grading-sitework": "Sitework & utilities", "insulation": "Insulation", "demolition": "Demolition",
     "painting": "Painting", "vendor": "Vendors & suppliers", "other": "Other specialty",
 }

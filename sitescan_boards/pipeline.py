@@ -200,8 +200,13 @@ async def run_boards_scrape() -> dict:
 
         for ref in new_refs:
             try:
-                pdf = await asyncio.to_thread(poller.fetch_pdf, ref.pdf_url)
-                items = await asyncio.to_thread(parse_agenda_pdf, pdf)
+                try:
+                    pdf = await asyncio.to_thread(poller.fetch_pdf, ref.pdf_url)
+                    items = await asyncio.to_thread(parse_agenda_pdf, pdf)
+                except poller.AgendaTooLarge:
+                    # BAR-Large posts the whole meeting packet as its agenda.
+                    from sitescan_boards.packet import read_packet
+                    items = await asyncio.to_thread(read_packet, ref.pdf_url, poller._session())
                 # Agendas restart numbering per section ("A. ...", "B. ..."); keep
                 # item_number unique per agenda so ON CONFLICT doesn't drop items.
                 seen_numbers = set()

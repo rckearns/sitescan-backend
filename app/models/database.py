@@ -547,6 +547,32 @@ class ProspectProforma(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class AppSetting(Base):
+    """A small shared setting edited by admins (e.g. the commercial-renovation rules)."""
+    __tablename__ = "app_settings"
+
+    key = Column(String(80), primary_key=True)
+    value = Column(JSON, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_by = Column(String(255), default="")
+
+
+class RenovationEdit(Base):
+    """An admin's changes to one entry in the commercial renovations list. Everyone sees them.
+    title/value/status replace the entry's own when set; hidden removes it from the list."""
+    __tablename__ = "renovation_edits"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    key = Column(String(80), nullable=False, unique=True, index=True)   # "permit:<id>" or "pipeline:<id>"
+    title = Column(String(500), default="")
+    value = Column(Float, nullable=True)
+    status = Column(String(80), default="")
+    notes = Column(Text, default="")
+    hidden = Column(Boolean, default=False)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+    updated_by = Column(String(255), default="")
+
+
 class ParcelAnalysis(Base):
     """Cached AI analysis for a parcel (keyed by TMS)."""
     __tablename__ = "parcel_analyses"

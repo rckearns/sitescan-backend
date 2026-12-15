@@ -17,6 +17,8 @@ DELETE /renovations/items/{key}     undo the edits to an entry (admin)
 POST   /renovations/manual          add a job by hand, e.g. from a broker report (admin)
 PUT    /renovations/manual/{id}     change it (admin)
 DELETE /renovations/manual/{id}     delete it (admin)
+POST   /renovations/import          read a broker's market report into candidate jobs (admin; saves nothing)
+POST   /renovations/manual/batch    add several reviewed candidates at once (admin)
 """
 import re
 from datetime import date, datetime, timedelta
@@ -341,3 +343,68 @@ async def edit_lead(lead_id: int, body: LeadIn, admin: User = Depends(require_ad
 async def delete_lead(lead_id: int, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     await db.delete(await _lead(db, lead_id))
     await db.commit()
+
+
+# ─── Import from a broker's market report ────────────────────────────────────
+
+class ImportIn(BaseModel):
+    """One of: a link to the report, the PDF itself (base64), or its text."""
+    url: str = Field("", max_length=2000)
+    pdf_base64: str = Field("", max_length=36_000_000)
+    text: str = Field("", max_length=400_000)
+    source: str = Field("", max_length=255, description="Overrides the report name the AI reads from its header")
+
+
+class BatchIn(BaseModel):
+    jobs: list[LeadIn] = Field(..., min_length=1, max_length=100)
+
+
+def _same(a: str, b: str) -> bool:
+    norm = lambda t: re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()     # noqa: E731
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+@router.post("/import")
+async def import_report(body: ImportIn, _admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    """Read a broker's market report and return the renovation leads it names, for review.
+    Nothing is saved: add the ones you want with POST /renovations/manual/batch."""
+    import base64
+    import binascii
+
+    from app.services import lease_reports as lr
+    try:
+        pdf, text = None, body.text
+        if body.pdf_base64:
+            try:
+                pdf = base64.b64decode(body.pdf_base64, validate=True)
+            except (binascii.Error, ValueError):
+                raise lr.ReportError("The uploaded file couldn't be read.")
+        elif body.url.strip():
+            pdf, text = await lr.fetch_report(body.url)
+        result = await lr.extract_leads(pdf=pdf, text=text)
+    except lr.ReportError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    source = body.source.strip() or lr.source_label(result["report"])
+    existing = (await db.execute(select(RenovationLead))).scalars().all()
+    for job in result["jobs"]:
+        job["source"] = source
+        job["source_url"] = body.url.strip()[:1000]
+        # Already added from this or an earlier report: same name, and same source or address.
+        job["already_added"] = any(_same(job["title"], r.title) and (_same(source, r.source) or _same(job["address"], r.address)
+                                                                       or not (job["address"] and r.address)) for r in existing)
+    return {"report": result["report"], "source": source, "candidates": result["jobs"], "count": len(result["jobs"])}
+
+
+@router.post("/manual/batch", status_code=201)
+async def add_leads(body: BatchIn, admin: User = Depends(require_admin), db: AsyncSession = Depends(get_db)):
+    """Add several jobs at once (the candidates an admin kept from an imported report)."""
+    rows = []
+    for job in body.jobs:
+        row = RenovationLead(title=job.title)
+        _fill(row, job, admin.email)
+        db.add(row)
+        rows.append(row)
+    await db.commit()
+    for row in rows:
+        await db.refresh(row)
+    return {"added": len(rows), "items": [lead_item(r) for r in rows]}

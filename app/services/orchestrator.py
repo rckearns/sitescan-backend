@@ -176,6 +176,9 @@ async def run_source_scan(
                     select(Project).where(
                         Project.source_id == "scbo",
                         Project.last_seen >= today_start,
+                        # Only a read made by the current scanner counts: rows from the old
+                        # one have no due date and merged ads, so they must not stand in.
+                        Project.external_id.like("scbo-ad-%"),
                     ).limit(1)
                 )
                 if cached.scalar_one_or_none():

@@ -24,7 +24,7 @@ CLASSIFY_PER_RUN = 150
 
 # Sources that read whole documents remember them in pipeline_documents so daily
 # runs only download and parse new postings.
-DOCUMENT_SOURCES = {"jbrc", "board"}
+DOCUMENT_SOURCES = {"jbrc", "board", "musc-board"}
 
 # (event source name, module, function, first-run lookback days, regular lookback days[, kwargs])
 # State approvals backfill far enough to catch projects approved over the last ~2 years.
@@ -35,6 +35,9 @@ SOURCES = [
     # Every ad still open on the pages read, not only ones published in the window: when SCBO
     # was unreachable for weeks, ads published meanwhile were otherwise never picked up.
     ("scbo-ae", "app.services.pipeline.scbo", "fetch_scbo_pipeline_events", 30, 4, {"published_in_range": False}),
+    # MUSC / MUSC Health trustees' minutes: leases, purchases, easements and capital budget
+    # changes, months ahead of any SCBO ad. Minutes are posted after the next meeting approves them.
+    ("musc-board", "app.services.pipeline.musc_board", "fetch_musc_board_events", 730, 200),
     ("board", "app.services.pipeline.boards", "fetch_board_events", 120, 30, {"min_score": 50}),
     # After board: checks the parcel of every BOARD:<TMS> project for a recent sale.
     ("deed", "app.services.pipeline.deeds", "fetch_deed_events", 0, 0),

@@ -195,6 +195,15 @@ async def run_source_scan(
                     ]
                 else:
                     projects = await scan_scbo()
+                    if projects:
+                        # The pages list every ad still open, so anything else has closed
+                        # (or is a row from before ads were told apart by SCBO's ad id).
+                        await session.execute(
+                            update(Project)
+                            .where(Project.source_id == "scbo", Project.is_active == True)
+                            .where(Project.external_id.notin_([p["external_id"] for p in projects]))
+                            .values(is_active=False)
+                        )
 
             elif source_id == "north-charleston-permits":
                 projects = await scan_north_charleston_permits()

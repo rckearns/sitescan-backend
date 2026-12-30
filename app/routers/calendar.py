@@ -55,6 +55,18 @@ def _request_from_title(title: str, address: str) -> str:
     return title.split(marker, 1)[1] if address and marker in title else ""
 
 
+def _scbo_in_charleston(p: Project) -> bool:
+    """A state bid in the Charleston area: by place, by agency (MUSC, College of Charleston,
+    The Citadel, ...) or by the agency code that starts its state project number."""
+    from app.services.pipeline.scbo import is_charleston_area
+    location = p.location or ""
+    return is_charleston_area({
+        "Project Number": p.solicitation_number or "", "Agency/Owner": p.agency or "",
+        "Project Location": "" if location == "South Carolina" else location,
+        "Project Name": p.title or "", "Description": p.description or "",
+    })
+
+
 def _board_name(code: str) -> str:
     from sitescan_boards import config
     return config.BOARDS.get(code, {}).get("name", code)
@@ -72,6 +84,8 @@ async def calendar_events(db: AsyncSession, start: date, end: date) -> list[dict
         Project.status.in_(BID_OPEN_STATUSES), Project.deadline >= lo, Project.deadline < hi,
     ))).scalars().all()
     for p in bids:
+        if p.source_id == "scbo" and not _scbo_in_charleston(p):
+            continue                      # SCBO is statewide; the calendar is for this market
         day = _day(p.deadline)
         seen.add(_dedupe_key(day, p.title))
         events.append({

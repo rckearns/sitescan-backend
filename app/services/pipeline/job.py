@@ -32,7 +32,9 @@ DOCUMENT_SOURCES = {"jbrc", "board"}
 # so the AI isn't asked about hundreds of irrelevant items.
 SOURCES = [
     ("jbrc", "app.services.pipeline.state_approvals", "fetch_state_approval_events", 830, 60),
-    ("scbo-ae", "app.services.pipeline.scbo", "fetch_scbo_pipeline_events", 30, 4),
+    # Every ad still open on the pages read, not only ones published in the window: when SCBO
+    # was unreachable for weeks, ads published meanwhile were otherwise never picked up.
+    ("scbo-ae", "app.services.pipeline.scbo", "fetch_scbo_pipeline_events", 30, 4, {"published_in_range": False}),
     ("board", "app.services.pipeline.boards", "fetch_board_events", 120, 30, {"min_score": 50}),
     # After board: checks the parcel of every BOARD:<TMS> project for a recent sale.
     ("deed", "app.services.pipeline.deeds", "fetch_deed_events", 0, 0),

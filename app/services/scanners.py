@@ -549,6 +549,18 @@ async def _fetch_scbo_html(url: str) -> str:
         return resp.text
 
 
+_SCBO_NOTICE_RE = re.compile(
+    r"\*+|\"|\b(?:revised|revision|correction|corrected|reposted|re-?bid|re-?advertise(?:d|ment)?|"
+    r"(?:addendum|amendment)\s*(?:no\.?|number|#)?\s*(?:\d+|one|two|three|four)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _scbo_base_name(title: str) -> str:
+    """An ad's project name without re-advertisement markers, for matching reissues."""
+    return re.sub(r"[^a-z0-9]+", " ", _SCBO_NOTICE_RE.sub(" ", title or "").lower()).strip()
+
+
 async def scan_scbo():
     """Scrape SC Business Opportunities - Construction category."""
     from app.config import get_settings
@@ -566,60 +578,64 @@ async def scan_scbo():
             logger.info(f"SCBO {date_str}: {len(html)} bytes, zenrows={'yes' if _zr else 'no'}")
             if "<b>Project Name:</b>" not in html:
                 logger.warning(f"SCBO {date_str}: no project markers — block/empty. First 200: {html[:200]!r}")
-            chunks = html.split("<b>Project Name:</b>")
-            for i, chunk in enumerate(chunks[1:], 1):
-                def grab(label):
-                    idx = chunk.find("<b>" + label + "</b>")
-                    if idx == -1:
-                        return ""
-                    after = chunk[idx:]
-                    m = re.search(r'margin-right:0\.5%["\x27]?>(.*?)</div>', after, re.DOTALL)
-                    return re.sub(r'<[^>]+>', ' ', m.group(1)).strip() if m else ""
-                name_m = re.search(r'margin-right:0\.5%["\x27]?>(.*?)</div>', chunk, re.DOTALL)
-                name = re.sub(r'<[^>]+>', ' ', name_m.group(1)).strip() if name_m else ""
-                if not name or len(name) < 3:
+            # Read each ad's labelled fields. (This used to pick values by position, which
+            # took "# of Bid Copies" for the project number, so ads that shared a value
+            # such as "1" were merged into one and due dates were never recorded.)
+            from app.services.pipeline.scbo import (
+                _project_number, parse_cost_range, parse_scbo_ads, parse_scbo_datetime,
+            )
+            for i, ad in enumerate(parse_scbo_ads(html), 1):
+                name = (ad.get("Project Name") or "").strip()
+                if len(name) < 3:
                     continue
-                proj_num = grab("Project Number:")
-                location = grab("Project Location:")
-                agency = grab("Agency/Owner:")
-                cost_range = grab("Construction Cost Range:")
-                desc_text = ""
-                dp = re.search(r'<p>(.*?)</p>', chunk, re.DOTALL)
-                if dp:
-                    desc_text = re.sub(r'<[^>]+>', ' ', dp.group(1)).strip()
-                ext_id = proj_num or f"scbo-{date_str}-{i}"
-                full_desc = f"{name}. {desc_text}. Cost: {cost_range}".strip()
+                proj_num = _project_number(ad.get("Project Number", ""))
+                location = (ad.get("Project Location") or "").strip()
+                agency = ad.get("Agency/Owner") or ""
+                cost_range = ad.get("Construction Cost Range") or ""
+                desc_text = ad.get("Description of Project") or ad.get("Description") or ""
+                ad_id = ad.get("_ad_id") or ""
+                # SCBO's own ad id: project numbers repeat across agencies ("2025-01").
+                ext_id = f"scbo-ad-{ad_id}" if ad_id else (proj_num or f"scbo-{date_str}-{i}")
+                full_desc = ". ".join(x for x in (name, desc_text, f"Cost: {cost_range}" if cost_range else "") if x)
                 cat = classify_project(name, full_desc)
                 ms = 50  # scored dynamically per-user at request time
-                value = None
-                val_m = re.findall(r'\$([\d,]+)', cost_range)
-                if val_m:
-                    try:
-                        value = int(val_m[-1].replace(',', ''))
-                    except (ValueError, IndexError):
-                        pass
+                _, estimate = parse_cost_range(cost_range)
+                value = int(estimate) if estimate else None
                 loc_str = location or "South Carolina"
                 geo_query = f"{loc_str}, South Carolina, USA" if loc_str != "South Carolina" else "Columbia, South Carolina, USA"
                 coords = await geocode(geo_query)
+                due = parse_scbo_datetime(ad.get("Bid/Submittal Date & Time") or ad.get("Resume Deadline") or "")
+                published = parse_scbo_datetime(ad.get("Ad Publish Date") or "")
                 results.append({
-                    "source_id": "scbo", "external_id": ext_id,
+                    "source_id": "scbo", "external_id": ext_id[:255],
                     "title": _clean_text(name, 500),
                     "description": _clean_text(full_desc, 1000),
-                    "location": loc_str,
+                    "location": loc_str[:255],
                     "latitude": coords[0] if coords else None,
                     "longitude": coords[1] if coords else None,
                     "value": value, "category": cat, "match_score": ms,
                     "status": "Accepting Bids",
-                    "posted_date": _parse_date(date_str),
+                    "posted_date": published or _parse_date(date_str),
+                    "deadline": due,
                     "agency": _clean_text(agency, 255),
-                    "solicitation_number": proj_num,
-                    "source_url": url,
-                    "raw_data": {"project_number": proj_num, "cost_range": cost_range},
+                    "solicitation_number": proj_num[:100],
+                    "source_url": f"https://scbo.sc.gov/online-edition?s={ad_id}" if ad_id else url,
+                    "raw_data": {"project_number": proj_num, "cost_range": cost_range, "ad_id": ad_id},
                 })
         except Exception as e:
             logger.error(f"SCBO error for {date_str}: {e}")
     seen = set()
     results = [r for r in results if r["external_id"] not in seen and not seen.add(r["external_id"])]
+    # A re-advertised or amended ad ("**REVISED**", "Addendum 1 - ...") replaces the earlier
+    # one: keep the newest ad per agency + project number + name.
+    newest: dict = {}
+    for r in results:
+        num = r["raw_data"].get("ad_id") or ""
+        key = (r["agency"].lower(), r["solicitation_number"].lower(), _scbo_base_name(r["title"]))
+        kept = newest.get(key)
+        if kept is None or (num.isdigit() and int(num) > int(kept["raw_data"].get("ad_id") or 0)):
+            newest[key] = r
+    results = list(newest.values())
     logger.info(f"SCBO: Found {len(results)} construction opportunities")
     return results
 

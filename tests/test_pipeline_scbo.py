@@ -191,3 +191,53 @@ def test_fetch_survives_errors_and_block_pages():
     events = asyncio.run(scbo.fetch_scbo_pipeline_events(
         date(2025, 2, 10), date(2025, 2, 20), client, delay_seconds=0))
     assert events == []
+
+
+# ─── Bid scanner: due dates (the calendar needs them) ────────────────────────
+
+def test_bid_scanner_records_each_ads_due_date_and_publish_date(monkeypatch):
+    import asyncio
+    from datetime import datetime
+    from pathlib import Path
+    from app.services import scanners
+
+    html = (Path(__file__).parent / "fixtures" / "scbo" / "scbo_c3_2025-02-19.html").read_text()
+
+    async def fake_html(url):
+        return html
+
+    async def no_geocode(q):
+        return None
+    monkeypatch.setattr(scanners, "_fetch_scbo_html", fake_html)
+    monkeypatch.setattr(scanners, "geocode", no_geocode)
+    bids = asyncio.run(scanners.scan_scbo())
+    assert len(bids) == 5                      # ads sharing "# of Bid Copies: 1" used to merge
+    lot = next(b for b in bids if b["solicitation_number"] == "25-10")
+    assert lot["deadline"] == datetime(2025, 3, 12, 14, 45)
+    assert lot["posted_date"] == datetime(2025, 2, 19)
+    assert lot["external_id"] == "scbo-ad-55553"
+    musc = next(b for b in bids if b["title"].startswith("MUSC Waring"))
+    assert musc["solicitation_number"] == "H51-N368-ML"
+    assert musc["value"] == 1000000
+    assert musc["posted_date"] == datetime(2025, 2, 13)
+    assert all(b["deadline"] is not None for b in bids)
+
+
+def test_pipeline_job_takes_every_open_scbo_ad():
+    from app.services.pipeline.job import SOURCES
+    scbo = next(s for s in SOURCES if s[0] == "scbo-ae")
+    assert scbo[5] == {"published_in_range": False}
+
+
+def test_local_government_ad_counts_as_charleston_even_with_a_parcel_number_location():
+    from app.services.pipeline.scbo import is_charleston_area
+    assert is_charleston_area({"Agency/Owner": "Charleston County", "Project Location": "TMS #3010000026",
+                               "Project Name": "Design/Build Services for Animal Services"})
+    assert not is_charleston_area({"Agency/Owner": "City of Aiken", "Project Location": "Charleston Hwy, Aiken"})
+
+
+def test_reissued_ad_names_match_the_original():
+    from app.services.scanners import _scbo_base_name
+    assert _scbo_base_name("Barnet Courtyard Transformer Upfit **REVISED**") == _scbo_base_name("Barnet Courtyard Transformer Upfit")
+    assert _scbo_base_name("Addendum 1- Horton Picnic Shelter") == _scbo_base_name("Horton Picnic Shelter")
+    assert _scbo_base_name("Linger Longer Drive Extension") != _scbo_base_name("8-Inch Water Line")

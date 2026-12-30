@@ -34,6 +34,9 @@ async def _seeded():
             Project(external_id="2", title="Closed bid", deadline=datetime(2027, 1, 13), **{**bid, "status": "Closed"}),
             Project(external_id="3", title="Too late", deadline=datetime(2027, 3, 1), **bid),
             Project(external_id="4", title="A permit, not a bid", deadline=datetime(2027, 1, 14), source_id="charleston-permits", status="Open", is_active=True),
+            # SCBO is statewide: an Upstate bid stays off the calendar; MUSC is kept by its agency code.
+            Project(external_id="5", title="Gym Roof", deadline=datetime(2027, 1, 15), source_id="scbo", status="Accepting Bids", is_active=True,
+                    agency="Greenville County Schools", location="Greenville"),
         ])
         proj = PipelineProject(project_key="PIP:H15.9689", title="Project 205 Student Housing", owner="College of Charleston", city="Charleston", estimate=90e6)
         s.add(proj)

@@ -38,7 +38,7 @@ DEED_SOURCE = "deed"
 
 @dataclass
 class PipelineEvent:
-    source: str                 # "jbrc", "sfaa", "scbo-ae", "scbo-construction", "board"
+    source: str                 # "jbrc", "sfaa", "scbo-ae", "scbo-construction", "board", "musc-board"
     external_id: str            # unique per event within its source (used to dedupe)
     project_key: str            # links events for the same project, e.g. "PIP:H15.9689"
     title: str

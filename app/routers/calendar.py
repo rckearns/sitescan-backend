@@ -58,11 +58,13 @@ def _request_from_title(title: str, address: str) -> str:
 def _scbo_in_charleston(p: Project) -> bool:
     """A state bid in the Charleston area: by place, by agency (MUSC, College of Charleston,
     The Citadel, ...) or by the agency code that starts its state project number."""
-    from app.services.pipeline.scbo import CHARLESTON_AGENCIES_RE, CHARLESTON_AGENCY_CODES, CHARLESTON_PLACES_RE
-    if (p.solicitation_number or "").upper()[:3] in CHARLESTON_AGENCY_CODES:
-        return True
-    return bool(CHARLESTON_AGENCIES_RE.search(f"{p.agency or ''} {p.title or ''}")
-                or CHARLESTON_PLACES_RE.search(f"{p.location or ''} {p.title or ''}"))
+    from app.services.pipeline.scbo import is_charleston_area
+    location = p.location or ""
+    return is_charleston_area({
+        "Project Number": p.solicitation_number or "", "Agency/Owner": p.agency or "",
+        "Project Location": "" if location == "South Carolina" else location,
+        "Project Name": p.title or "", "Description": p.description or "",
+    })
 
 
 def _board_name(code: str) -> str:

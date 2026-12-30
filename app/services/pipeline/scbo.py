@@ -201,8 +201,8 @@ def is_charleston_area(ad: dict) -> bool:
     if proj_num[:3] in CHARLESTON_AGENCY_CODES:
         return True
     agency = ad.get("Agency/Owner", "")
-    if CHARLESTON_AGENCIES_RE.search(agency):
-        return True
+    if CHARLESTON_AGENCIES_RE.search(agency) or CHARLESTON_PLACES_RE.search(agency):
+        return True                       # incl. "Charleston County", "Town of James Island"
     location = _strip_street_names(ad.get("Project Location", ""))
     if location.strip():
         # A stated location decides it: an Aiken job on "Charleston Hwy" isn't ours.

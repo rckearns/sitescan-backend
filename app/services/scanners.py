@@ -549,6 +549,18 @@ async def _fetch_scbo_html(url: str) -> str:
         return resp.text
 
 
+_SCBO_NOTICE_RE = re.compile(
+    r"\*+|\"|\b(?:revised|revision|correction|corrected|reposted|re-?bid|re-?advertise(?:d|ment)?|"
+    r"(?:addendum|amendment)\s*(?:no\.?|number|#)?\s*(?:\d+|one|two|three|four)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _scbo_base_name(title: str) -> str:
+    """An ad's project name without re-advertisement markers, for matching reissues."""
+    return re.sub(r"[^a-z0-9]+", " ", _SCBO_NOTICE_RE.sub(" ", title or "").lower()).strip()
+
+
 async def scan_scbo():
     """Scrape SC Business Opportunities - Construction category."""
     from app.config import get_settings
@@ -614,6 +626,16 @@ async def scan_scbo():
             logger.error(f"SCBO error for {date_str}: {e}")
     seen = set()
     results = [r for r in results if r["external_id"] not in seen and not seen.add(r["external_id"])]
+    # A re-advertised or amended ad ("**REVISED**", "Addendum 1 - ...") replaces the earlier
+    # one: keep the newest ad per agency + project number + name.
+    newest: dict = {}
+    for r in results:
+        num = r["raw_data"].get("ad_id") or ""
+        key = (r["agency"].lower(), r["solicitation_number"].lower(), _scbo_base_name(r["title"]))
+        kept = newest.get(key)
+        if kept is None or (num.isdigit() and int(num) > int(kept["raw_data"].get("ad_id") or 0)):
+            newest[key] = r
+    results = list(newest.values())
     logger.info(f"SCBO: Found {len(results)} construction opportunities")
     return results
 

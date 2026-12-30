@@ -227,3 +227,17 @@ def test_pipeline_job_takes_every_open_scbo_ad():
     from app.services.pipeline.job import SOURCES
     scbo = next(s for s in SOURCES if s[0] == "scbo-ae")
     assert scbo[5] == {"published_in_range": False}
+
+
+def test_local_government_ad_counts_as_charleston_even_with_a_parcel_number_location():
+    from app.services.pipeline.scbo import is_charleston_area
+    assert is_charleston_area({"Agency/Owner": "Charleston County", "Project Location": "TMS #3010000026",
+                               "Project Name": "Design/Build Services for Animal Services"})
+    assert not is_charleston_area({"Agency/Owner": "City of Aiken", "Project Location": "Charleston Hwy, Aiken"})
+
+
+def test_reissued_ad_names_match_the_original():
+    from app.services.scanners import _scbo_base_name
+    assert _scbo_base_name("Barnet Courtyard Transformer Upfit **REVISED**") == _scbo_base_name("Barnet Courtyard Transformer Upfit")
+    assert _scbo_base_name("Addendum 1- Horton Picnic Shelter") == _scbo_base_name("Horton Picnic Shelter")
+    assert _scbo_base_name("Linger Longer Drive Extension") != _scbo_base_name("8-Inch Water Line")
